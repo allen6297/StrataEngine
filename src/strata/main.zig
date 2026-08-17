@@ -2,6 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 
 const strata = @import("Strata");
+const editor = @import("editor");
 
 const Options = struct {
     editor: bool = false,
@@ -9,6 +10,9 @@ const Options = struct {
     /// the keyboard; 0 means run until the window is closed.
     frames: u32 = 0,
     headless: bool = false,
+    dump_ui: bool = false,
+    screenshot: ?[:0]const u8 = null,
+    open: ?[]const u8 = null,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -23,10 +27,20 @@ pub fn main(init: std.process.Init) !void {
             options.editor = true;
         } else if (std.mem.eql(u8, arg, "--headless")) {
             options.headless = true;
+        } else if (std.mem.eql(u8, arg, "--dump-ui")) {
+            options.dump_ui = true;
+        } else if (std.mem.eql(u8, arg, "--screenshot")) {
+            i += 1;
+            if (i == args.len) return error.MissingScreenshotPath;
+            options.screenshot = try gpa.dupeZ(u8, args[i]);
         } else if (std.mem.eql(u8, arg, "--frames")) {
             i += 1;
             if (i == args.len) return error.MissingFrameCount;
             options.frames = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--open")) {
+            i += 1;
+            if (i == args.len) return error.MissingScenePath;
+            options.open = args[i];
         } else {
             std.log.err("unknown argument '{s}'", .{arg});
             return error.BadUsage;
@@ -38,9 +52,15 @@ pub fn main(init: std.process.Init) !void {
     const stdout = &stdout_file_writer.interface;
 
     if (options.editor) {
-        // The tree and inspector come next, on top of dvui.
-        try stdout.writeAll("strata: --editor is not implemented yet\n");
-        try stdout.flush();
+        try editor.app.run(gpa, .{
+            .io = init.io,
+            .environ_map = init.environ_map,
+            .frames = options.frames,
+            .dump_ui = if (options.dump_ui) stdout else null,
+            .screenshot = options.screenshot,
+            .open = options.open,
+        });
+        if (options.dump_ui) try stdout.flush();
         return;
     }
 

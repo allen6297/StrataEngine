@@ -6,9 +6,12 @@
 const std = @import("std");
 
 pub const document = @import("document.zig");
+pub const ui = @import("ui.zig");
+pub const app = @import("app.zig");
 
 pub const Document = document.Document;
 pub const NodeId = document.NodeId;
+pub const Editor = ui.Editor;
 
 test {
     std.testing.refAllDecls(@This());

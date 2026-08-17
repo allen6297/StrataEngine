@@ -54,15 +54,25 @@ pub fn build(b: *std.Build) void {
     });
     mod.linkLibrary(sdl_lib);
 
+    // dvui is editor-only scaffolding. It pulls the same SDL package the
+    // engine does, so the two dedup into a single libSDL3 rather than
+    // colliding at link time.
+    const dvui_dep = b.dependency("dvui", .{
+        .target = target,
+        .optimize = optimize,
+        .backend = .sdl3,
+    });
+
     // The editor is its own module: it depends on the engine, and the engine
     // does not depend on it, so `strata_runtime` can link one without the
-    // other.
+    // other — and dvui goes with it when it is eventually dropped.
     const editor_mod = b.addModule("editor", .{
         .root_source_file = b.path("src/editor/root.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
             .{ .name = "Strata", .module = mod },
+            .{ .name = "dvui", .module = dvui_dep.module("dvui_sdl3") },
         },
     });
 

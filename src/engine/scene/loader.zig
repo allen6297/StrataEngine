@@ -260,46 +260,6 @@ pub fn loadSourceWithOptions(
     return loadWithOptions(gpa, world, tree, reg, &doc, options, diag);
 }
 
-pub const FileError = Error || std.fs.File.OpenError || std.fs.File.ReadError || error{FileTooBig};
-
-/// Largest scene file we will read. Generous for text, and a bound so a
-/// corrupt path cannot ask for an unbounded allocation.
-pub const max_scene_bytes = 64 * 1024 * 1024;
-
-pub fn loadFile(
-    gpa: Allocator,
-    world: *World,
-    tree: *Hierarchy,
-    reg: Registry,
-    dir: std.fs.Dir,
-    sub_path: []const u8,
-    diag: *Diagnostic,
-) FileError!Scene {
-    const source = try dir.readFileAlloc(gpa, sub_path, max_scene_bytes);
-    defer gpa.free(source);
-    return loadSource(gpa, world, tree, reg, source, diag);
-}
-
-pub fn saveFile(
-    gpa: Allocator,
-    world: *const World,
-    reg: Registry,
-    root: Entity,
-    dir: std.fs.Dir,
-    sub_path: []const u8,
-) !void {
-    var doc = try saveDocument(gpa, world, reg, root);
-    defer doc.deinit();
-
-    var buffer: [4096]u8 = undefined;
-    var file = try dir.createFile(sub_path, .{});
-    defer file.close();
-
-    var file_writer = file.writer(&buffer);
-    try format.write(&doc, &file_writer.interface);
-    try file_writer.interface.flush();
-}
-
 pub const SaveError = error{UnsaveableScene} || Allocator.Error;
 
 /// Rebuilds a document from the live entities under `root`.
@@ -397,6 +357,48 @@ fn absolutePath(a: Allocator, world: *const World, e: Entity) SaveError![]const 
     w.writeByte('/') catch return error.UnsaveableScene;
     path_mod.writePath(world, e, &w) catch return error.UnsaveableScene;
     return a.dupe(u8, w.buffered());
+}
+
+pub const FileError = Error || std.Io.Dir.ReadFileAllocError;
+
+/// Largest scene file we will read. Generous for text, and a bound so a
+/// corrupt path cannot ask for an unbounded allocation.
+pub const max_scene_bytes = 64 * 1024 * 1024;
+
+pub fn loadFile(
+    gpa: Allocator,
+    io: std.Io,
+    world: *World,
+    tree: *Hierarchy,
+    reg: Registry,
+    dir: std.Io.Dir,
+    sub_path: []const u8,
+    diag: *Diagnostic,
+) FileError!Scene {
+    const source = try dir.readFileAlloc(io, sub_path, gpa, .limited(max_scene_bytes));
+    defer gpa.free(source);
+    return loadSource(gpa, world, tree, reg, source, diag);
+}
+
+pub fn saveFile(
+    gpa: Allocator,
+    io: std.Io,
+    world: *const World,
+    reg: Registry,
+    root: Entity,
+    dir: std.Io.Dir,
+    sub_path: []const u8,
+) !void {
+    var doc = try saveDocument(gpa, world, reg, root);
+    defer doc.deinit();
+
+    var file = try dir.createFile(io, sub_path, .{});
+    defer file.close(io);
+
+    var buffer: [4096]u8 = undefined;
+    var file_writer = file.writer(io, &buffer);
+    try format.write(&doc, &file_writer.interface);
+    try file_writer.interface.flush();
 }
 
 const testing = std.testing;

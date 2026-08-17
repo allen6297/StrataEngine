@@ -28,7 +28,9 @@ unnecessary.
 
 **On dvui:** scaffolding only. Once Strata's own UI nodes can host the
 editor, the editor moves onto them and dvui is dropped — maintaining two
-UI systems for one product isn't worth it.
+UI systems for one product isn't worth it. It is pinned to exactly the
+SDL package the engine uses; two different SDL packages would each build
+their own libSDL3 and collide at link time.
 
 ## | Architecture
 
@@ -228,6 +230,24 @@ ordered insert. Putting a node back under its old parent is not enough if
 it lands at the end of a list it used to sit in the middle of; sibling
 order is authoring data.
 
+**The inspector is generic.** It walks the component registry's field
+table and picks a widget per field kind, so a component added to the
+engine appears in the inspector with no UI work. That is the payoff the
+registry was built for, and the same table already drives scene load and
+save.
+
+**dvui owns the editor's OS window**, rather than the engine's platform
+layer. Its backend does window, event pump and rendering as one piece,
+and an `SDL_Window` could not cross the boundary anyway — engine and dvui
+each translate SDL's headers into their own distinct types. So the
+runtime uses the platform layer, the editor uses dvui, and neither knows
+about the other. When Strata's UI nodes take over, only the editor side
+is rewritten.
+
+**Checking the editor without a person at the keyboard.** `--frames N`
+bounds a run, `--dump-ui` writes the resolved widget tree as JSON, and
+`--screenshot PATH` writes the last frame. `--open PATH` loads a scene.
+
 ## | Scripting
 
 RoseGold attaches as a `Script` component. A script system iterates
@@ -300,6 +320,9 @@ demand at export time. No downloadable export templates.
 4. App shell (window, frame loop) and the editor's undo history
 5. Editor tree + inspector
 6. Scripting
+
+Steps 1-5 are in. The editor opens and saves scenes, edits properties
+through a registry-driven inspector, and every change is undoable.
 
 Transform hierarchy comes before the editor. Depth bucketing keeps it out
 of the storage layout, so it can no longer force entity storage to

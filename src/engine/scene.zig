@@ -32,6 +32,28 @@ pub const propagate2D = transform.propagate2D;
 pub const propagate3D = transform.propagate3D;
 pub const propagateAll = transform.propagateAll;
 
+/// The components and node types the engine ships with.
+///
+/// Everything registered here becomes loadable, saveable, and inspectable for
+/// free. The list is short because the engine is: transforms are what exists
+/// so far, and it grows as the renderer and physics land.
+pub const builtin_registry: Registry = .init(
+    .{ Transform2D, Transform3D },
+    &.{
+        .{ .name = "Node", .components = &.{} },
+        .{ .name = "Node2D", .components = &.{"transform2d"} },
+        .{ .name = "Node3D", .components = &.{"transform3d"} },
+    },
+);
+
 test {
     std.testing.refAllDecls(@This());
+}
+
+test "the builtin registry resolves its own node types" {
+    const testing = std.testing;
+    try testing.expect(builtin_registry.component("transform2d") != null);
+    try testing.expect(builtin_registry.component("transform3d") != null);
+    try testing.expectEqual(@as(usize, 1), builtin_registry.nodeType("Node2D").?.components.len);
+    try testing.expectEqual(@as(usize, 0), builtin_registry.nodeType("Node").?.components.len);
 }

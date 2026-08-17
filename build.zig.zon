@@ -33,8 +33,15 @@
     // internet connectivity.
     .dependencies = .{
         .sdl = .{
-            .url = "https://github.com/castholm/SDL/archive/refs/tags/v0.5.3+3.4.14.tar.gz",
-            .hash = "sdl-0.5.3+3.4.14-SDL--v4eqAGuIKFsspMVxBxZf1OIEmmH-yHDdEl9ZRdX",
+            // Pinned to exactly what dvui depends on. Two different SDL
+            // packages would each build their own libSDL3 and collide at link
+            // time; matching the hash makes Zig dedup them into one.
+            .url = "git+https://github.com/david-vanderson/SDL#5bbcf665494fe14acadf50601edf6d5f74ebf96a",
+            .hash = "sdl-0.4.2+3.4.4-SDL--tB1pQFLgwvCakiiOSoZIuVaz6a6-_gOZC66AGRD",
+        },
+        .dvui = .{
+            .url = "git+https://github.com/david-vanderson/dvui#7c597c5564c3f55cdb876f5ea5a55bb7120cdef9",
+            .hash = "dvui-0.5.0-dev-AQFJmYBGAQFhUuXUS0U7WFjJ08PUmNUhuzUVr7x7JPZK",
         },
     },
     .paths = .{
