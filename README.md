@@ -9,7 +9,7 @@ A Godot-like game engine. 2D and 3D, built-in editor, own scripting language.
 | Library   | Implementation                       |
 |-----------|--------------------------------------|
 | Zig       | Engine implementation language       |
-| SDL 3     | Window, input, GPU                   |
+| SDL 3     | Window, input, GPU — built from source |
 | zphysics  | 3D physics — Jolt + JoltC bindings   |
 | Box2D 3.x | 2D physics — C API, via `@cImport`   |
 | dvui      | Editor UI — **temporary**, see below |
@@ -19,6 +19,12 @@ repo and pulled in as a `build.zig.zon` dependency. The engine reaches it
 through a narrow embedding API, which keeps the boundary honest and lets
 RoseGold have users other than Strata. Cross-cutting changes cost two
 commits; a local path override covers stretches of heavy iteration.
+
+**On SDL:** built from source as a Zig package, not linked from the
+system. `strata_runtime` is compiled on demand at export time, and a
+system SDL would mean needing a matching one installed for every target
+you export to — which is the thing the Zig toolchain otherwise makes
+unnecessary.
 
 **On dvui:** scaffolding only. Once Strata's own UI nodes can host the
 editor, the editor moves onto them and dvui is dropped — maintaining two
@@ -182,6 +188,46 @@ into known types, and a scene is heterogeneous nodes with arbitrary
 component sets — precisely the schema-unknown case, which would land in a
 `Value` tree anyway.
 
+## | Frame
+
+    input -> systems/scripts -> command flush -> hierarchy refresh
+          -> transform propagate -> render
+
+The flush lands after all systems and before propagation. A reparent
+queued by a script has to reach the depth index in the same frame;
+flushed later, every such change lags by a frame, which is close to
+impossible to diagnose from the symptom.
+
+The mutating half of that order is kept free of any window or renderer,
+so it can be driven headlessly — by tests now, and by the exported
+runtime later.
+
+## | Editor
+
+Every editor mutation is reversible, and the history is built in from the
+editor's first commit rather than retrofitted.
+
+**Nodes carry their own IDs.** Undoing a node's creation destroys its
+entity; redoing creates a fresh one with a different handle, since
+generational handles exist precisely so the old one stays dead. A history
+entry holding a raw entity handle would therefore be stale as soon as an
+earlier create or delete is undone and redone. So the history speaks in
+session-scoped node IDs, and the ID-to-entity binding is rebuilt whenever
+a node comes back. Node IDs are never serialized: scene files address
+nodes by path, entity handles are runtime-only.
+
+**Deleting serializes.** A delete writes the subtree out through the scene
+format and destroys it; undo re-loads that text under the recorded parent,
+at the recorded sibling position, and rebinds the saved IDs to the new
+entities. Save and load agree on pre-order traversal, which is what makes
+pairing them up sound — and it means undo exercises the same round trip
+the file format is already tested against.
+
+Restoring to the *recorded sibling position* is why the hierarchy grew an
+ordered insert. Putting a node back under its old parent is not enough if
+it lands at the end of a list it used to sit in the middle of; sibling
+order is authoring data.
+
 ## | Scripting
 
 RoseGold attaches as a `Script` component. A script system iterates
@@ -251,8 +297,9 @@ demand at export time. No downloadable export templates.
 1. Entity storage
 2. Transform hierarchy
 3. Scene load (tree -> entities)
-4. Editor tree + inspector
-5. Scripting
+4. App shell (window, frame loop) and the editor's undo history
+5. Editor tree + inspector
+6. Scripting
 
 Transform hierarchy comes before the editor. Depth bucketing keeps it out
 of the storage layout, so it can no longer force entity storage to

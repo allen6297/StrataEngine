@@ -28,6 +28,15 @@ pub fn build(b: *std.Build) void {
     // to our consumers. We must give it a name because a Zig package can expose
     // multiple modules and consumers will need to be able to specify which
     // module they want to access.
+    // SDL is built from source rather than linked from the system, so the
+    // runtime can be cross-compiled to any target at export time. A system
+    // SDL would mean needing a matching one for every target you export to.
+    const sdl_dep = b.dependency("sdl", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const sdl_lib = sdl_dep.artifact("SDL3");
+
     const mod = b.addModule("Strata", .{
         // The root source file is the "entry point" of this module. Users of
         // this module will only be able to access public declarations contained
@@ -42,6 +51,19 @@ pub fn build(b: *std.Build) void {
         // Without this the module's tests always build in Debug, so `zig build
         // test -Doptimize=...` would silently not cover them.
         .optimize = optimize,
+    });
+    mod.linkLibrary(sdl_lib);
+
+    // The editor is its own module: it depends on the engine, and the engine
+    // does not depend on it, so `strata_runtime` can link one without the
+    // other.
+    const editor_mod = b.addModule("editor", .{
+        .root_source_file = b.path("src/editor/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "Strata", .module = mod },
+        },
     });
 
     // Here we define an executable. An executable needs to have a root module
@@ -82,6 +104,7 @@ pub fn build(b: *std.Build) void {
                 // can be extremely useful in case of collisions (which can happen
                 // importing modules from different packages).
                 .{ .name = "Strata", .module = mod },
+                .{ .name = "editor", .module = editor_mod },
             },
         }),
     });
@@ -141,7 +164,13 @@ pub fn build(b: *std.Build) void {
     // A top level step for running all tests. dependOn can be called multiple
     // times and since the two run steps do not depend on one another, this will
     // make the two of them run in parallel.
+    const editor_tests = b.addTest(.{
+        .root_module = editor_mod,
+    });
+    const run_editor_tests = b.addRunArtifact(editor_tests);
+
     const test_step = b.step("test", "Run tests");
+    test_step.dependOn(&run_editor_tests.step);
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
 

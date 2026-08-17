@@ -62,12 +62,39 @@ const Pending = struct {
     line: u32,
 };
 
+/// Where a document is attached, and what the caller wants to learn about it.
+pub const LoadOptions = struct {
+    /// Attach the document's root under this node rather than standing it up
+    /// free. Restoring a deleted subtree uses this.
+    parent: Entity = .none,
+    /// Sibling to insert before when `parent` is set; `.none` appends.
+    before: Entity = .none,
+    /// Filled with every entity created, in document order. That order is the
+    /// same one `saveDocument` writes in, which is what lets a caller pair
+    /// saved nodes with restored ones.
+    created: ?*std.ArrayList(Entity) = null,
+    /// Allocator backing `created`.
+    created_gpa: ?Allocator = null,
+};
+
 pub fn load(
     gpa: Allocator,
     world: *World,
     tree: *Hierarchy,
     reg: Registry,
     doc: *const format.Document,
+    diag: *Diagnostic,
+) Error!Scene {
+    return loadWithOptions(gpa, world, tree, reg, doc, .{}, diag);
+}
+
+pub fn loadWithOptions(
+    gpa: Allocator,
+    world: *World,
+    tree: *Hierarchy,
+    reg: Registry,
+    doc: *const format.Document,
+    options: LoadOptions,
     diag: *Diagnostic,
 ) Error!Scene {
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -112,11 +139,19 @@ pub fn load(
         // --- create ------------------------------------------------------
         const e = try world.create();
         try tree.addRoot(world, e);
-        if (parent != .none) {
-            tree.setParent(world, e, parent) catch |err| {
+
+        // The document's own root attaches under options.parent when one was
+        // given, which is how a detached subtree goes back where it came from.
+        const attach_to = if (parent != .none) parent else options.parent;
+        const attach_before = if (parent != .none) Entity.none else options.before;
+        if (attach_to != .none) {
+            tree.setParentBefore(world, e, attach_to, attach_before) catch |err| {
                 diag.set(section.line, 1, "cannot attach '{s}': {s}", .{ section.name, @errorName(err) });
                 return error.InvalidScene;
             };
+        }
+        if (options.created) |list| {
+            try list.append(options.created_gpa.?, e);
         }
 
         _ = try world.add(e, Name{
@@ -208,9 +243,61 @@ pub fn loadSource(
     source: []const u8,
     diag: *Diagnostic,
 ) Error!Scene {
+    return loadSourceWithOptions(gpa, world, tree, reg, source, .{}, diag);
+}
+
+pub fn loadSourceWithOptions(
+    gpa: Allocator,
+    world: *World,
+    tree: *Hierarchy,
+    reg: Registry,
+    source: []const u8,
+    options: LoadOptions,
+    diag: *Diagnostic,
+) Error!Scene {
     var doc = try format.parse(gpa, source, diag);
     defer doc.deinit();
-    return load(gpa, world, tree, reg, &doc, diag);
+    return loadWithOptions(gpa, world, tree, reg, &doc, options, diag);
+}
+
+pub const FileError = Error || std.fs.File.OpenError || std.fs.File.ReadError || error{FileTooBig};
+
+/// Largest scene file we will read. Generous for text, and a bound so a
+/// corrupt path cannot ask for an unbounded allocation.
+pub const max_scene_bytes = 64 * 1024 * 1024;
+
+pub fn loadFile(
+    gpa: Allocator,
+    world: *World,
+    tree: *Hierarchy,
+    reg: Registry,
+    dir: std.fs.Dir,
+    sub_path: []const u8,
+    diag: *Diagnostic,
+) FileError!Scene {
+    const source = try dir.readFileAlloc(gpa, sub_path, max_scene_bytes);
+    defer gpa.free(source);
+    return loadSource(gpa, world, tree, reg, source, diag);
+}
+
+pub fn saveFile(
+    gpa: Allocator,
+    world: *const World,
+    reg: Registry,
+    root: Entity,
+    dir: std.fs.Dir,
+    sub_path: []const u8,
+) !void {
+    var doc = try saveDocument(gpa, world, reg, root);
+    defer doc.deinit();
+
+    var buffer: [4096]u8 = undefined;
+    var file = try dir.createFile(sub_path, .{});
+    defer file.close();
+
+    var file_writer = file.writer(&buffer);
+    try format.write(&doc, &file_writer.interface);
+    try file_writer.interface.flush();
 }
 
 pub const SaveError = error{UnsaveableScene} || Allocator.Error;

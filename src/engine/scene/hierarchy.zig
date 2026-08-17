@@ -41,6 +41,8 @@ pub const SetParentError = error{
     Cycle,
     /// The move would push part of the subtree past `max_depth`.
     TooDeep,
+    /// The requested insertion point is not a child of the target parent.
+    NotASibling,
 } || Allocator.Error;
 
 pub const Hierarchy = struct {
@@ -68,16 +70,39 @@ pub const Hierarchy = struct {
 
     /// Reparents `child` under `new_parent`, or makes it a root when
     /// `new_parent` is `.none`. Appends to the end of the sibling list.
-    ///
-    /// Validates fully before mutating, so a rejected move leaves the tree
-    /// exactly as it was.
     pub fn setParent(
         self: *Hierarchy,
         world: *World,
         child: Entity,
         new_parent: Entity,
     ) SetParentError!void {
+        return self.setParentBefore(world, child, new_parent, .none);
+    }
+
+    /// Reparents `child` under `new_parent`, inserting it directly before
+    /// `before` — or appending when `before` is `.none`.
+    ///
+    /// Undo needs the ordered form: putting a node back under its old parent
+    /// is not enough if it lands at the end of a list it used to sit in the
+    /// middle of. Sibling order is authoring data, so restoring it exactly is
+    /// part of restoring the tree.
+    ///
+    /// Validates fully before mutating, so a rejected move leaves the tree
+    /// exactly as it was.
+    pub fn setParentBefore(
+        self: *Hierarchy,
+        world: *World,
+        child: Entity,
+        new_parent: Entity,
+        before: Entity,
+    ) SetParentError!void {
         if (!world.has(Node, child)) return error.NotInTree;
+
+        if (before != .none) {
+            if (before == child) return error.NotASibling;
+            const before_node = world.get(Node, before) orelse return error.NotInTree;
+            if (before_node.parent != new_parent) return error.NotASibling;
+        }
 
         var base_depth: u8 = 0;
         if (new_parent != .none) {
@@ -100,7 +125,7 @@ pub const Hierarchy = struct {
         if (@as(u32, base_depth) + height > max_depth - 1) return error.TooDeep;
 
         unlink(world, child);
-        link(world, child, new_parent);
+        link(world, child, new_parent, before);
         setSubtreeDepth(world, child, base_depth);
         self.dirty = true;
     }
@@ -226,13 +251,31 @@ fn unlink(world: *World, e: Entity) void {
     }
 }
 
-/// Appends `child` to `parent`'s child list. `child` must already be unlinked.
-fn link(world: *World, child: Entity, parent: Entity) void {
+/// Links `child` into `parent`'s child list before `before`, or at the end
+/// when `before` is `.none`. `child` must already be unlinked.
+fn link(world: *World, child: Entity, parent: Entity, before: Entity) void {
     const child_node = world.get(Node, child).?;
     child_node.parent = parent;
     if (parent == .none) return;
 
     const parent_node = world.get(Node, parent).?;
+
+    if (before != .none) {
+        const before_node = world.get(Node, before).?;
+        const prev = before_node.prev_sibling;
+
+        child_node.prev_sibling = prev;
+        child_node.next_sibling = before;
+        before_node.prev_sibling = child;
+
+        if (prev != .none) {
+            world.get(Node, prev).?.next_sibling = child;
+        } else {
+            parent_node.first_child = child;
+        }
+        return;
+    }
+
     if (parent_node.last_child == .none) {
         parent_node.first_child = child;
         parent_node.last_child = child;

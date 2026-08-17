@@ -1,6 +1,9 @@
 # Zig build artifacts
 .zig-cache/
 zig-out/
+# Fetched dependency sources. build.zig.zon pins the URL and hash, so this
+# is reproducible rather than something to vendor.
+zig-pkg/
 
 # macOS
 .DS_Store

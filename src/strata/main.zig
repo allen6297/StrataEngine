@@ -1,30 +1,95 @@
 const std = @import("std");
 const Io = std.Io;
 
-const Strata = @import("Strata");
+const strata = @import("Strata");
+
+const Options = struct {
+    editor: bool = false,
+    /// Run this many frames then exit. For smoke-testing without a person at
+    /// the keyboard; 0 means run until the window is closed.
+    frames: u32 = 0,
+    headless: bool = false,
+};
 
 pub fn main(init: std.process.Init) !void {
-    const arena: std.mem.Allocator = init.arena.allocator();
-    const args = try init.minimal.args.toSlice(arena);
+    const gpa: std.mem.Allocator = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(gpa);
+
+    var options: Options = .{};
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--editor")) {
+            options.editor = true;
+        } else if (std.mem.eql(u8, arg, "--headless")) {
+            options.headless = true;
+        } else if (std.mem.eql(u8, arg, "--frames")) {
+            i += 1;
+            if (i == args.len) return error.MissingFrameCount;
+            options.frames = try std.fmt.parseInt(u32, args[i], 10);
+        } else {
+            std.log.err("unknown argument '{s}'", .{arg});
+            return error.BadUsage;
+        }
+    }
 
     var stdout_buffer: [1024]u8 = undefined;
     var stdout_file_writer: Io.File.Writer = .init(.stdout(), init.io, &stdout_buffer);
     const stdout = &stdout_file_writer.interface;
 
-    // Placeholder until there is an engine to run. The editor lands behind
-    // `--editor` once the scene tree and inspector exist.
-    for (args[1..]) |arg| {
-        if (std.mem.eql(u8, arg, "--editor")) {
-            try stdout.writeAll("strata: --editor is not implemented yet\n");
-            try stdout.flush();
-            return;
-        }
+    if (options.editor) {
+        // The tree and inspector come next, on top of dvui.
+        try stdout.writeAll("strata: --editor is not implemented yet\n");
+        try stdout.flush();
+        return;
     }
 
-    var world: Strata.World = .init(arena);
+    var world: strata.World = .init(gpa);
     defer world.deinit();
-    const e = try world.create();
+    var tree: strata.Hierarchy = .empty;
+    defer tree.deinit(gpa);
+    var commands: strata.CommandBuffer = .init(gpa);
+    defer commands.deinit();
 
-    try stdout.print("strata: entity storage online ({f})\n", .{e});
+    const stage: strata.app.Stage = .{
+        .world = &world,
+        .tree = &tree,
+        .commands = &commands,
+        .gpa = gpa,
+    };
+
+    if (options.headless) {
+        var frame: u32 = 0;
+        while (options.frames == 0 or frame < options.frames) : (frame += 1) {
+            try strata.app.step(stage);
+        }
+        try stdout.print("strata: ran {d} headless frames\n", .{frame});
+        try stdout.flush();
+        return;
+    }
+
+    var window: strata.platform.Window = strata.platform.Window.open(.{}) catch |err| {
+        std.log.err("could not open a window: {s}", .{strata.platform.lastError()});
+        return err;
+    };
+    defer window.close();
+
+    try stdout.print("strata: window open, SDL {d}\n", .{strata.platform.c.SDL_GetVersion()});
+    try stdout.flush();
+
+    var frame: u32 = 0;
+    while (true) : (frame += 1) {
+        const input = window.poll();
+        if (input.quit) break;
+        if (input.pressed(.escape)) break;
+
+        // input -> systems -> flush -> refresh -> propagate. Systems and
+        // rendering are the two ends still missing.
+        try strata.app.step(stage);
+
+        if (options.frames != 0 and frame + 1 >= options.frames) break;
+    }
+
+    try stdout.print("strata: ran {d} frames\n", .{frame + 1});
     try stdout.flush();
 }

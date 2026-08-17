@@ -5,6 +5,9 @@ const std = @import("std");
 pub const ecs = @import("ecs.zig");
 pub const math = @import("math.zig");
 pub const scene = @import("scene.zig");
+pub const platform = @import("platform.zig");
+pub const app = @import("app.zig");
+pub const assets = @import("assets.zig");
 
 pub const Entity = ecs.Entity;
 pub const World = ecs.World;

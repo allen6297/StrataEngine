@@ -56,6 +56,8 @@ pub const FieldInfo = struct {
     kind: FieldKind,
 };
 
+pub const SnapshotError = error{MissingComponent} || Allocator.Error;
+
 pub const FieldError = error{
     MissingComponent,
     UnknownField,
@@ -82,6 +84,16 @@ pub const ComponentInfo = struct {
     /// have. The saver skips those, so a scene file records only what was
     /// actually authored and diffs stay small.
     isDefault: *const fn (*const World, Entity, usize) FieldError!bool,
+
+    remove: *const fn (*World, Entity) bool,
+    /// Copies the whole component into `a`. Undoing a component removal needs
+    /// the entire value back, not field by field — a field walk would lose
+    /// anything the registry cannot express, and skipped fields are exactly
+    /// the ones it cannot.
+    snapshot: *const fn (*const World, Entity, Allocator) SnapshotError!*const anyopaque,
+    /// Writes a snapshot back. The pointer must have come from `snapshot` on
+    /// this same component.
+    restore: *const fn (*World, Entity, *const anyopaque) Allocator.Error!void,
 
     pub fn fieldIndex(self: *const ComponentInfo, name: []const u8) ?usize {
         for (self.fields, 0..) |f, i| {
@@ -180,6 +192,9 @@ fn infoFor(comptime T: type) ComponentInfo {
         .setEntityField = impl.setEntityField,
         .getEntityField = impl.getEntityField,
         .isDefault = impl.isDefault,
+        .remove = impl.remove,
+        .snapshot = impl.snapshot,
+        .restore = impl.restore,
     };
 }
 
@@ -299,6 +314,22 @@ fn Impl(comptime T: type) type {
                 }
             }
             return error.UnknownField;
+        }
+
+        fn remove(world: *World, e: Entity) bool {
+            return world.remove(T, e);
+        }
+
+        fn snapshot(world: *const World, e: Entity, a: Allocator) SnapshotError!*const anyopaque {
+            const component = world.get(T, e) orelse return error.MissingComponent;
+            const copy = try a.create(T);
+            copy.* = component.*;
+            return copy;
+        }
+
+        fn restore(world: *World, e: Entity, ptr: *const anyopaque) Allocator.Error!void {
+            const typed: *const T = @ptrCast(@alignCast(ptr));
+            _ = try world.add(e, typed.*);
         }
 
         fn isDefault(world: *const World, e: Entity, index: usize) FieldError!bool {
