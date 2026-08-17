@@ -111,9 +111,38 @@ Incremental bucket maintenance is available later if it ever measures.
   component add/remove as well as spawn, free, and reparent: removal
   swap-pops the dense array, which would otherwise let a forward iterator
   walk past a live entity.
-- `name -> entity` lookup is runtime infrastructure. `NodePath`
+- `path -> entity` lookup is runtime infrastructure. `NodePath`
   properties resolve to entity handles at load; dynamic lookups use a
-  per-scene name map. Only the reverse (`entity -> node`) is editor-only.
+  per-scene index keyed by path from the scene root, not by bare name —
+  names are unique only among siblings, so a name alone cannot identify a
+  node. Only the reverse (`entity -> node`) is editor-only.
+
+## | Component registry
+
+Comptime reflection over each registered component's fields, emitted as a
+runtime table. Everything downstream addresses components by string —
+`transform2d`, `position` — instead of by Zig type.
+
+One mechanism, four callers: the scene loader writing parsed values into
+fields, the saver reading them back, the inspector drawing arbitrary
+components without per-type UI, and the RoseGold marshalling boundary.
+That last one is why the registry decides whether a component can gain a
+field without touching VM code.
+
+A component declares `skip_fields` to keep derived state out of the file.
+`Transform2D.world` needs it: propagation rewrites it every frame, so
+serializing it would write noise that changes on every save. It also has
+no representable field type, which is the point — a field the registry
+cannot express must be excluded deliberately rather than by accident.
+
+The saver writes only fields that differ from a freshly-constructed
+component, so a scene records what was authored rather than every default
+in the engine.
+
+Entity-valued fields are the one thing that cannot travel as a value: a
+handle is meaningless in a file. They are written as `path("...")` and go
+through separate accessors, which is what forces reference resolution into
+its own pass.
 
 ## | Scene format
 
@@ -121,7 +150,7 @@ Text, flat, `.tscn`-shaped. One section per node, one line per property:
 
 ```
 [node type="Sprite2D" name="Player" parent="."]
-transform/position = (0, 32)
+transform2d/position = (0, 32)
 sprite/texture = asset("a3f9e2c1")
 ```
 
@@ -142,7 +171,10 @@ Two constraints fall out of addressing nodes by name path:
 - Sibling names must be unique. The editor enforces it at create and
   rename time (`Enemy`, `Enemy2`), or paths go ambiguous and scenes stop
   round-tripping.
-- Sections are written parent-before-child, so loading is single-pass.
+- Sections are written parent-before-child, so building the tree is a
+  single pass. Resolving references is not: a `path("...")` may point at a
+  node that appears later in the file, so it happens in a second pass once
+  every node exists.
 
 ZON stays for project config and `.import` sidecars, where the schema is
 known. It's a poor fit for scenes: `std.zon`'s runtime API deserializes
@@ -164,8 +196,8 @@ comes before syntax settles.
 
 The shape of that boundary is set by marshalling rather than lifecycle.
 Turning a RoseGold value into a component field needs a type registry on
-the engine side for the VM to interrogate, and that registry decides
-whether component fields can be added without touching VM code.
+the engine side for the VM to interrogate — the same one the scene format
+and inspector use, described above.
 
 ## | Physics
 

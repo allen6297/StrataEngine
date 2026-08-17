@@ -20,6 +20,10 @@ const Node = hierarchy.Node;
 const Hierarchy = hierarchy.Hierarchy;
 
 pub const Transform2D = struct {
+    /// `world` is recomputed by propagation every frame, so serialising it
+    /// would write noise into the scene file that changes on every save.
+    pub const skip_fields = .{"world"};
+
     position: math.Vec2 = .{},
     rotation: f32 = 0,
     scale: math.Vec2 = .one,
@@ -33,6 +37,9 @@ pub const Transform2D = struct {
 };
 
 pub const Transform3D = struct {
+    /// See `Transform2D.skip_fields`.
+    pub const skip_fields = .{"world"};
+
     position: math.Vec3 = .{},
     rotation: math.Quat = .identity,
     scale: math.Vec3 = .one,
