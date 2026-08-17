@@ -244,9 +244,25 @@ runtime uses the platform layer, the editor uses dvui, and neither knows
 about the other. When Strata's UI nodes take over, only the editor side
 is rewritten.
 
+**Reparenting is drag-and-drop.** One gesture expresses both operations
+the tree supports: the top and bottom quarters of a row drop as a sibling
+before or after it, the middle half drops as a child. That is exactly the
+split `setParentBefore` was added for — reordering among siblings needs
+the position, not just the parent. A drop is one undo step, and an
+illegal one (a node onto its own descendant, or beside the single scene
+root) is refused with the tree untouched.
+
+The drop indicator is computed at the end of a frame and drawn on the
+next: rows get their rectangles as the tree is walked, so the target is
+not known until the walk has finished. A frame of lag is invisible during
+a drag.
+
 **Checking the editor without a person at the keyboard.** `--frames N`
-bounds a run, `--dump-ui` writes the resolved widget tree as JSON, and
-`--screenshot PATH` writes the last frame. `--open PATH` loads a scene.
+bounds a run, `--dump-ui` writes the resolved widget tree as JSON,
+`--screenshot PATH` writes a frame, `--open PATH` loads a scene, and
+`--drag FROM TO` replays a real press/motion/release sequence between two
+tree rows — which is how the gesture path gets exercised rather than only
+the drop arithmetic the unit tests cover.
 
 ## | Scripting
 

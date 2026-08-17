@@ -35,11 +35,18 @@ pub const Options = struct {
     /// frame. The editor has no person at the keyboard under test, so this is
     /// how its layout gets checked.
     dump_ui: ?*std.Io.Writer = null,
-    /// Write the last frame to this path as a BMP. Same purpose as `dump_ui`:
-    /// checking the editor without a person in front of it.
+    /// Write frame `frames - 1` to this path as a BMP. Same purpose as
+    /// `dump_ui`: checking the editor without a person in front of it.
+    ///
+    /// Reading pixels back after the present returns the previous buffer, so
+    /// the capture happens one iteration later than the frame it shows.
     screenshot: ?[:0]const u8 = null,
     /// Scene file to open. Without one the editor starts on a bare root.
     open: ?[]const u8 = null,
+    /// Drag the Nth visible tree row onto the Mth, as `.{ from, to }`. Injects
+    /// the real press/motion/release sequence, so it exercises the gesture
+    /// path rather than only the drop arithmetic the unit tests cover.
+    scripted_drag: ?[2]u32 = null,
 };
 
 pub fn run(gpa: Allocator, options: Options) !void {
@@ -108,9 +115,15 @@ pub fn run(gpa: Allocator, options: Options) !void {
 
     var interrupted = false;
     var frames: u32 = 0;
+    // One extra iteration so the screenshot's read-back lands on the frame the
+    // caller asked for rather than the one before it.
+    const iterations = if (options.frames != 0 and options.screenshot != null)
+        options.frames + 1
+    else
+        options.frames;
 
     while (window_open and !editor.quit) {
-        const last_frame = options.frames != 0 and frames + 1 >= options.frames;
+        const last_frame = iterations != 0 and frames + 1 >= iterations;
         // Arming has to happen before begin: capture covers the build phase of
         // the frame that follows.
         if (options.dump_ui != null and last_frame) dvui.debug.captureFrame();
@@ -118,6 +131,11 @@ pub fn run(gpa: Allocator, options: Options) !void {
         const nstime = win.beginWait(interrupted);
         try win.begin(nstime);
         try backend.addAllEvents(&win);
+
+        // Injected after the first frame, once rows have real rectangles.
+        if (options.scripted_drag) |rows| {
+            try scriptDrag(&win, &editor, rows[0], rows[1], frames);
+        }
 
         handleShortcuts(&editor);
         try ui.frame(&editor);
@@ -142,7 +160,7 @@ pub fn run(gpa: Allocator, options: Options) !void {
         }
 
         frames += 1;
-        if (options.frames != 0 and frames >= options.frames) break;
+        if (iterations != 0 and frames >= iterations) break;
 
         // dvui renders on demand, so the normal path blocks until something
         // happens. A frame-limited run has nobody to generate events, so it
@@ -151,6 +169,34 @@ pub fn run(gpa: Allocator, options: Options) !void {
             const wait_micros = win.waitTime(end_micros);
             interrupted = try backend.waitEventTimeout(wait_micros);
         }
+    }
+}
+
+/// Replays a drag across four frames: press, two motions (dvui needs movement
+/// past a threshold before a press counts as a drag), then release.
+fn scriptDrag(win: *dvui.Window, editor: *Editor, from: u32, to: u32, frame: u32) !void {
+    if (editor.rows.items.len <= @max(from, to)) return;
+
+    const source = editor.rows.items[from].rect;
+    const target = editor.rows.items[to].rect;
+    const start: dvui.Point.Physical = .{ .x = source.x + source.w * 0.5, .y = source.y + source.h * 0.5 };
+    // Aim at the middle band, which is the "make it a child" zone.
+    const end: dvui.Point.Physical = .{ .x = target.x + target.w * 0.5, .y = target.y + target.h * 0.5 };
+
+    switch (frame) {
+        2 => {
+            _ = try win.addEventMouseMotion(.{ .pt = start });
+            _ = try win.addEventMouseButton(.left, .press);
+        },
+        // Comfortably past dvui's 3-natural-pixel drag threshold, whatever the
+        // display scale.
+        3 => _ = try win.addEventMouseMotion(.{ .pt = .{ .x = start.x, .y = start.y + 40 } }),
+        4 => _ = try win.addEventMouseMotion(.{ .pt = end }),
+        5 => {
+            _ = try win.addEventMouseMotion(.{ .pt = end });
+            _ = try win.addEventMouseButton(.left, .release);
+        },
+        else => {},
     }
 }
 

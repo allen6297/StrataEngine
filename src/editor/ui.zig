@@ -34,6 +34,25 @@ const Value = strata.scene.Value;
 
 const indent_per_level = 14;
 
+/// Names this drag so a tree drag cannot be confused with any other dvui drag.
+const drag_name = "strata.tree.node";
+
+/// Where a drop lands relative to the row under the cursor. The top and bottom
+/// bands reorder among siblings; the middle band reparents. That split is what
+/// lets one gesture express both, which is why the hierarchy has an ordered
+/// insert rather than only an append.
+pub const DropZone = enum { before, into, after };
+
+const DropTarget = struct {
+    node: NodeId,
+    zone: DropZone,
+};
+
+const RowRect = struct {
+    node: NodeId,
+    rect: dvui.Rect.Physical,
+};
+
 /// dvui's theme has no caption font, only a body font to derive one from.
 fn captionFont() dvui.Font {
     const body = dvui.themeGet().font_body;
@@ -53,6 +72,18 @@ pub const Editor = struct {
     /// Reset every frame; holds label text and other throwaway strings.
     scratch: std.heap.ArenaAllocator,
 
+    /// Node being dragged, once the pointer has actually moved. Null while a
+    /// press might still turn out to be a plain click.
+    dragging: NodeId = .none,
+    /// Row rectangles collected this frame, for hit-testing a drop.
+    rows: std.ArrayList(RowRect) = .empty,
+    /// Resolved at the end of a frame and drawn on the next one. Rows are laid
+    /// out as the tree is walked, so the target is not known until the walk has
+    /// finished; a frame of lag is invisible during a drag.
+    drop: ?DropTarget = null,
+    /// Set when the pointer is released mid-drag, resolved after the walk.
+    drop_at: ?dvui.Point.Physical = null,
+
     quit: bool = false,
 
     pub fn init(gpa: Allocator, world: *World, tree: *Hierarchy, doc: *Document) Editor {
@@ -67,6 +98,7 @@ pub const Editor = struct {
 
     pub fn deinit(self: *Editor) void {
         self.expanded.deinit(self.gpa);
+        self.rows.deinit(self.gpa);
         self.scratch.deinit();
         self.* = undefined;
     }
@@ -193,7 +225,81 @@ fn treePanel(ed: *Editor) Allocator.Error!void {
         dvui.label(@src(), "(empty — use Add Node)", .{}, .{});
         return;
     }
+
+    ed.rows.clearRetainingCapacity();
+    ed.drop_at = null;
     try treeRow(ed, ed.root, 0);
+
+    try resolveDrop(ed);
+}
+
+/// Turns the collected row rects into a drop target, and applies one if the
+/// pointer was released this frame.
+fn resolveDrop(ed: *Editor) Allocator.Error!void {
+    if (ed.dragging == .none) {
+        ed.drop = null;
+        return;
+    }
+
+    ed.drop = hitTest(ed, dvui.currentWindow().mouse_pt);
+    const released = ed.drop_at orelse return;
+    const target = hitTest(ed, released);
+    const dragged = ed.dragging;
+
+    ed.dragging = .none;
+    ed.drop = null;
+    ed.drop_at = null;
+
+    const t = target orelse return;
+    applyDrop(ed, dragged, t) catch {};
+}
+
+fn hitTest(ed: *Editor, point: dvui.Point.Physical) ?DropTarget {
+    for (ed.rows.items) |row| {
+        if (!row.rect.contains(point)) continue;
+        if (row.node == ed.dragging) return null;
+
+        // Top and bottom quarters reorder; the middle half reparents. A node
+        // with no children gets no "into" band from its own row — dropping onto
+        // it still parents, which is the common intent.
+        const edge = row.rect.h * 0.25;
+        const offset = point.y - row.rect.y;
+        const zone: DropZone = if (offset < edge)
+            .before
+        else if (offset > row.rect.h - edge)
+            .after
+        else
+            .into;
+
+        return .{ .node = row.node, .zone = zone };
+    }
+    return null;
+}
+
+fn applyDrop(ed: *Editor, dragged: NodeId, target: DropTarget) !void {
+    switch (target.zone) {
+        .into => {
+            try ed.doc.reparent(dragged, target.node, .none);
+            try ed.expand(target.node);
+        },
+        .before, .after => {
+            const e = ed.doc.entityOf(target.node) orelse return;
+            const node = ed.world.get(Node, e) orelse return;
+            const parent = ed.doc.idOf(node.parent);
+
+            // Dropping beside a root would make a second root, which a scene
+            // cannot have.
+            if (parent == .none) return;
+
+            const before = switch (target.zone) {
+                .before => target.node,
+                .after => ed.doc.idOf(node.next_sibling),
+                .into => unreachable,
+            };
+            try ed.doc.reparent(dragged, parent, before);
+        },
+    }
+    ed.selected = dragged;
 }
 
 fn treeRow(ed: *Editor, id: NodeId, depth: u32) Allocator.Error!void {
@@ -204,17 +310,36 @@ fn treeRow(ed: *Editor, id: NodeId, depth: u32) Allocator.Error!void {
     const has_children = node.first_child != .none;
     const open = ed.isExpanded(id);
     const selected = id == ed.selected;
+    const drop_here: ?DropZone = if (ed.drop) |d| (if (d.node == id) d.zone else null) else null;
 
     {
-        var row = dvui.box(@src(), .{ .dir = .horizontal }, .{
+        // A ButtonWidget rather than a plain box: it already knows how to match
+        // mouse events and hover, which is what press-to-select and
+        // press-to-drag both need.
+        var row: dvui.ButtonWidget = undefined;
+        row.init(@src(), .{}, .{
             .id_extra = @intFromEnum(id),
             .expand = .horizontal,
-            .background = selected,
-            .color_fill = if (selected) dvui.themeGet().highlight.fill else null,
+            .background = selected or drop_here == .into,
+            .color_fill = if (selected or drop_here == .into)
+                dvui.themeGet().highlight.fill
+            else
+                null,
             // Without this the root's expander is clipped by the panel edge.
             .padding = .{ .x = 4, .w = 4 },
         });
-        defer row.deinit();
+
+        const row_rect = row.data().borderRectScale().r;
+        try ed.rows.append(ed.gpa, .{ .node = id, .rect = row_rect });
+
+        row.drawBackground();
+
+        // ButtonWidget places children by gravity, not in a line, so the row's
+        // contents need their own horizontal box.
+        var content = dvui.box(@src(), .{ .dir = .horizontal }, .{
+            .id_extra = @intFromEnum(id),
+            .expand = .horizontal,
+        });
 
         _ = dvui.spacer(@src(), .{ .min_size_content = .{ .w = @floatFromInt(depth * indent_per_level) } });
 
@@ -230,18 +355,31 @@ fn treeRow(ed: *Editor, id: NodeId, depth: u32) Allocator.Error!void {
             _ = dvui.spacer(@src(), .{ .min_size_content = .{ .w = 16 } });
         }
 
-        if (dvui.labelClick(@src(), "{s}", .{name.text}, .{}, .{
+        dvui.label(@src(), "{s}", .{name.text}, .{
             .id_extra = @intFromEnum(id),
             .expand = .horizontal,
-        })) {
-            ed.selected = id;
-        }
+            .gravity_y = 0.5,
+        });
 
         dvui.label(@src(), "{s}", .{name.type_name}, .{
             .id_extra = @intFromEnum(id),
             .font = captionFont(),
             .gravity_x = 1.0,
+            .gravity_y = 0.5,
         });
+
+        content.deinit();
+
+        // After the children, so the expander gets first refusal on its own
+        // press. dvui skips events another widget already handled, and the row
+        // covers the expander's rect.
+        handleRowEvents(ed, &row, id);
+        row.deinit();
+
+        // Insertion line, drawn over the row it belongs to.
+        if (drop_here) |zone| {
+            if (zone != .into) drawInsertLine(row_rect, zone, depth);
+        }
     }
 
     if (!open) return;
@@ -249,6 +387,61 @@ fn treeRow(ed: *Editor, id: NodeId, depth: u32) Allocator.Error!void {
     while (child != .none) {
         try treeRow(ed, ed.doc.idOf(child), depth + 1);
         child = (ed.world.get(Node, child) orelse return).next_sibling;
+    }
+}
+
+fn drawInsertLine(row_rect: dvui.Rect.Physical, zone: DropZone, depth: u32) void {
+    const thickness = 2 * dvui.windowNaturalScale();
+    const inset = @as(f32, @floatFromInt(depth * indent_per_level)) * dvui.windowNaturalScale();
+    const line: dvui.Rect.Physical = .{
+        .x = row_rect.x + inset,
+        .y = if (zone == .before) row_rect.y else row_rect.y + row_rect.h - thickness,
+        .w = row_rect.w - inset,
+        .h = thickness,
+    };
+    line.fill(.{}, .{ .color = dvui.themeGet().highlight.fill orelse dvui.themeGet().text });
+}
+
+/// Press selects and arms a drag; motion promotes it to a real drag; release
+/// records where the drop landed. `dragPreStart` is what lets one press mean
+/// either a click or a drag without deciding up front.
+fn handleRowEvents(ed: *Editor, row: *dvui.ButtonWidget, id: NodeId) void {
+    for (dvui.events()) |*event| {
+        if (!row.matchEvent(event)) continue;
+
+        const me = switch (event.evt) {
+            .mouse => |m| m,
+            else => continue,
+        };
+
+        switch (me.action) {
+            // Only press and release carry a pointer button; motion does not,
+            // so the button check belongs inside these arms rather than above
+            // the switch.
+            .press => {
+                if (!me.button.pointer()) continue;
+                event.handle(@src(), row.data());
+                dvui.captureMouse(row.data(), event.num);
+                dvui.dragPreStart(me.button, me.p, .{ .name = drag_name, .cursor = .hand });
+                ed.selected = id;
+            },
+            .motion => {
+                if (!dvui.captured(row.data().id)) continue;
+                if (dvui.dragging(me.p, drag_name) != null) {
+                    event.handle(@src(), row.data());
+                    ed.dragging = id;
+                }
+            },
+            .release => {
+                if (!me.button.pointer()) continue;
+                if (!dvui.captured(row.data().id)) continue;
+                event.handle(@src(), row.data());
+                dvui.captureMouse(null, event.num);
+                if (ed.dragging != .none) ed.drop_at = me.p;
+                dvui.dragEnd();
+            },
+            else => {},
+        }
     }
 }
 
@@ -291,10 +484,14 @@ fn nameSection(ed: *Editor, id: NodeId, e: Entity) Allocator.Error!void {
 
     dvui.label(@src(), "Name", .{}, .{ .min_size_content = .{ .w = 90 }, .gravity_y = 0.5 });
 
-    var entry = dvui.textEntry(@src(), .{ .text = .{ .buffer_dynamic = .{
-        .backing = &name_buffer,
-        .allocator = ed.scratch.allocator(),
-    } } }, .{ .expand = .horizontal, .id_extra = @intFromEnum(id) });
+    // `.internal` gives dvui per-widget-id storage that persists across
+    // frames. A shared buffer would leak one node's name into the next, and
+    // one allocated from the per-frame scratch arena would be freed underneath
+    // the widget.
+    var entry = dvui.textEntry(@src(), .{ .text = .{ .internal = .{ .limit = 128 } } }, .{
+        .expand = .horizontal,
+        .id_extra = @intFromEnum(id),
+    });
 
     // Seed from the model unless the user is mid-edit; dvui keeps the widget's
     // own text across frames, so only push when it actually differs.
@@ -310,8 +507,6 @@ fn nameSection(ed: *Editor, id: NodeId, e: Entity) Allocator.Error!void {
 
     dvui.label(@src(), "{s}", .{name.type_name}, .{ .font = captionFont(), .gravity_y = 0.5 });
 }
-
-var name_buffer: []u8 = &.{};
 
 fn componentSection(
     ed: *Editor,
@@ -527,4 +722,230 @@ fn addComponentSection(ed: *Editor, id: NodeId, e: Entity) Allocator.Error!void 
     if (dvui.dropdown(@src(), missing.items, .{ .choice = &choice }, .{}, .{ .expand = .horizontal })) {
         ed.doc.addComponent(id, missing.items[choice]) catch {};
     }
+}
+
+const testing = std.testing;
+
+/// Exercises the drop logic without a window. The gesture itself is dvui's
+/// business; which node lands where is ours, and that is where the bugs are.
+const Fixture = struct {
+    world: World,
+    tree: Hierarchy,
+    doc: Document,
+    ed: Editor,
+    gpa: Allocator,
+
+    fn init(gpa: Allocator) !*Fixture {
+        const self = try gpa.create(Fixture);
+        self.* = .{
+            .world = .init(gpa),
+            .tree = .empty,
+            .doc = undefined,
+            .ed = undefined,
+            .gpa = gpa,
+        };
+        self.doc = .init(gpa, &self.world, &self.tree, strata.scene.builtin_registry);
+        self.ed = .init(gpa, &self.world, &self.tree, &self.doc);
+        return self;
+    }
+
+    fn deinit(self: *Fixture) void {
+        const gpa = self.gpa;
+        self.ed.deinit();
+        self.doc.deinit();
+        self.tree.deinit(gpa);
+        self.world.deinit();
+        gpa.destroy(self);
+    }
+
+    /// Lays rows out as 20-pixel bands stacked from y=0, matching what the
+    /// tree would produce.
+    fn layout(self: *Fixture, nodes: []const NodeId) !void {
+        self.ed.rows.clearRetainingCapacity();
+        for (nodes, 0..) |node, i| {
+            try self.ed.rows.append(self.gpa, .{
+                .node = node,
+                .rect = .{ .x = 0, .y = @floatFromInt(i * 20), .w = 200, .h = 20 },
+            });
+        }
+    }
+
+    fn childNames(self: *Fixture, id: NodeId, buf: [][]const u8) [][]const u8 {
+        var n: usize = 0;
+        var child = self.world.get(Node, self.doc.entityOf(id).?).?.first_child;
+        while (child != .none) : (n += 1) {
+            buf[n] = self.world.get(Name, child).?.text;
+            child = self.world.get(Node, child).?.next_sibling;
+        }
+        return buf[0..n];
+    }
+};
+
+fn at(x: f32, y: f32) dvui.Point.Physical {
+    return .{ .x = x, .y = y };
+}
+
+test "a row's bands split into reorder, reparent, reorder" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+
+    const root = try f.doc.createNode(.none, .none, "Node2D", "Root");
+    const a = try f.doc.createNode(root, .none, "Node2D", "A");
+    f.ed.dragging = root;
+    try f.layout(&.{ root, a });
+
+    // Row A spans y 20..40, so 20..25 is before, 25..35 is into, 35..40 is after.
+    try testing.expectEqual(DropZone.before, hitTest(&f.ed, at(10, 21)).?.zone);
+    try testing.expectEqual(DropZone.into, hitTest(&f.ed, at(10, 30)).?.zone);
+    try testing.expectEqual(DropZone.after, hitTest(&f.ed, at(10, 39)).?.zone);
+    try testing.expectEqual(a, hitTest(&f.ed, at(10, 30)).?.node);
+}
+
+test "the dragged row and empty space are not drop targets" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+
+    const root = try f.doc.createNode(.none, .none, "Node2D", "Root");
+    const a = try f.doc.createNode(root, .none, "Node2D", "A");
+    f.ed.dragging = a;
+    try f.layout(&.{ root, a });
+
+    // Dropping a node onto itself is meaningless, and below the last row there
+    // is nothing to drop onto.
+    try testing.expect(hitTest(&f.ed, at(10, 30)) == null);
+    try testing.expect(hitTest(&f.ed, at(10, 500)) == null);
+    try testing.expect(hitTest(&f.ed, at(10, 10)) != null);
+}
+
+test "dropping into a node reparents it there" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+
+    const root = try f.doc.createNode(.none, .none, "Node2D", "Root");
+    const a = try f.doc.createNode(root, .none, "Node2D", "A");
+    const b = try f.doc.createNode(root, .none, "Node2D", "B");
+
+    try applyDrop(&f.ed, b, .{ .node = a, .zone = .into });
+
+    var buf: [8][]const u8 = undefined;
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"A"}), f.childNames(root, &buf));
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"B"}), f.childNames(a, &buf));
+    // The target opens so the moved node is visible where it landed.
+    try testing.expect(f.ed.expanded.contains(a));
+    try testing.expectEqual(b, f.ed.selected);
+    try Hierarchy.checkInvariants(&f.world);
+}
+
+test "dropping before and after reorders among siblings" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+
+    const root = try f.doc.createNode(.none, .none, "Node2D", "Root");
+    const a = try f.doc.createNode(root, .none, "Node2D", "A");
+    _ = try f.doc.createNode(root, .none, "Node2D", "B");
+    const c = try f.doc.createNode(root, .none, "Node2D", "C");
+
+    var buf: [8][]const u8 = undefined;
+
+    try applyDrop(&f.ed, c, .{ .node = a, .zone = .before });
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "C", "A", "B" }), f.childNames(root, &buf));
+
+    try applyDrop(&f.ed, c, .{ .node = a, .zone = .after });
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "A", "C", "B" }), f.childNames(root, &buf));
+    try Hierarchy.checkInvariants(&f.world);
+}
+
+test "dropping after the last sibling appends" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+
+    const root = try f.doc.createNode(.none, .none, "Node2D", "Root");
+    const a = try f.doc.createNode(root, .none, "Node2D", "A");
+    const b = try f.doc.createNode(root, .none, "Node2D", "B");
+
+    try applyDrop(&f.ed, a, .{ .node = b, .zone = .after });
+
+    var buf: [8][]const u8 = undefined;
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "B", "A" }), f.childNames(root, &buf));
+    try Hierarchy.checkInvariants(&f.world);
+}
+
+test "a node moves between parents, keeping its own subtree" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+
+    const root = try f.doc.createNode(.none, .none, "Node2D", "Root");
+    const a = try f.doc.createNode(root, .none, "Node2D", "A");
+    const b = try f.doc.createNode(root, .none, "Node2D", "B");
+    const branch = try f.doc.createNode(a, .none, "Node2D", "Branch");
+    const leaf = try f.doc.createNode(branch, .none, "Node2D", "Leaf");
+
+    try applyDrop(&f.ed, branch, .{ .node = b, .zone = .into });
+
+    var buf: [8][]const u8 = undefined;
+    try testing.expectEqualDeep(@as([]const []const u8, &.{}), f.childNames(a, &buf));
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"Branch"}), f.childNames(b, &buf));
+    try testing.expectEqual(
+        f.doc.entityOf(branch).?,
+        f.world.get(Node, f.doc.entityOf(leaf).?).?.parent,
+    );
+    try testing.expectEqual(@as(u8, 3), f.world.get(Node, f.doc.entityOf(leaf).?).?.depth);
+    try Hierarchy.checkInvariants(&f.world);
+}
+
+test "dropping beside the root is refused" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+
+    const root = try f.doc.createNode(.none, .none, "Node2D", "Root");
+    const a = try f.doc.createNode(root, .none, "Node2D", "A");
+
+    // A scene has exactly one root, so there is nowhere for a sibling of it
+    // to go.
+    try applyDrop(&f.ed, a, .{ .node = root, .zone = .before });
+    try applyDrop(&f.ed, a, .{ .node = root, .zone = .after });
+
+    var buf: [8][]const u8 = undefined;
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"A"}), f.childNames(root, &buf));
+    try Hierarchy.checkInvariants(&f.world);
+}
+
+test "dropping a node into its own descendant is refused" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+
+    const root = try f.doc.createNode(.none, .none, "Node2D", "Root");
+    const parent = try f.doc.createNode(root, .none, "Node2D", "Parent");
+    const child = try f.doc.createNode(parent, .none, "Node2D", "Child");
+
+    try testing.expectError(
+        error.IllegalMove,
+        applyDrop(&f.ed, parent, .{ .node = child, .zone = .into }),
+    );
+
+    var buf: [8][]const u8 = undefined;
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"Parent"}), f.childNames(root, &buf));
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"Child"}), f.childNames(parent, &buf));
+    try Hierarchy.checkInvariants(&f.world);
+}
+
+test "a drop is a single undo step" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+
+    const root = try f.doc.createNode(.none, .none, "Node2D", "Root");
+    const a = try f.doc.createNode(root, .none, "Node2D", "A");
+    const b = try f.doc.createNode(root, .none, "Node2D", "B");
+
+    try applyDrop(&f.ed, b, .{ .node = a, .zone = .into });
+    try testing.expectEqualStrings("Move Node", f.doc.undoLabel().?);
+
+    var buf: [8][]const u8 = undefined;
+    try f.doc.undo();
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "A", "B" }), f.childNames(root, &buf));
+
+    try f.doc.redo();
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"A"}), f.childNames(root, &buf));
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"B"}), f.childNames(a, &buf));
+    try Hierarchy.checkInvariants(&f.world);
 }

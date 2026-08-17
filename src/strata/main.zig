@@ -13,6 +13,7 @@ const Options = struct {
     dump_ui: bool = false,
     screenshot: ?[:0]const u8 = null,
     open: ?[]const u8 = null,
+    scripted_drag: ?[2]u32 = null,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -37,6 +38,14 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
             if (i == args.len) return error.MissingFrameCount;
             options.frames = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--drag")) {
+            i += 1;
+            if (i + 1 >= args.len) return error.MissingDragRows;
+            options.scripted_drag = .{
+                try std.fmt.parseInt(u32, args[i], 10),
+                try std.fmt.parseInt(u32, args[i + 1], 10),
+            };
+            i += 1;
         } else if (std.mem.eql(u8, arg, "--open")) {
             i += 1;
             if (i == args.len) return error.MissingScenePath;
@@ -59,6 +68,7 @@ pub fn main(init: std.process.Init) !void {
             .dump_ui = if (options.dump_ui) stdout else null,
             .screenshot = options.screenshot,
             .open = options.open,
+            .scripted_drag = options.scripted_drag,
         });
         if (options.dump_ui) try stdout.flush();
         return;
