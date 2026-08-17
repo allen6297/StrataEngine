@@ -19,6 +19,7 @@ const dvui = @import("dvui");
 const strata = @import("Strata");
 
 const document = @import("document.zig");
+const layout_mod = @import("layout.zig");
 const Document = document.Document;
 const NodeId = document.NodeId;
 
@@ -61,9 +62,15 @@ fn captionFont() dvui.Font {
 
 pub const Editor = struct {
     gpa: Allocator,
+    io: std.Io,
     world: *World,
     tree: *Hierarchy,
     doc: *Document,
+    /// Owned by the caller; dvui's dockspace mutates it as panels are dragged.
+    layout: *dvui.DockingWidget.Layout.DockLayout,
+
+    /// Where Save writes. Null until a scene has been opened or saved once.
+    scene_path: ?[]const u8 = null,
 
     root: NodeId = .none,
     selected: NodeId = .none,
@@ -71,6 +78,10 @@ pub const Editor = struct {
     expanded: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
     /// Reset every frame; holds label text and other throwaway strings.
     scratch: std.heap.ArenaAllocator,
+    /// Backs the output panel. Not per-frame: messages have to outlive the
+    /// frame that produced them.
+    log_arena: std.heap.ArenaAllocator,
+    messages: std.ArrayList([]const u8) = .empty,
 
     /// Node being dragged, once the pointer has actually moved. Null while a
     /// press might still turn out to be a plain click.
@@ -84,23 +95,52 @@ pub const Editor = struct {
     /// Set when the pointer is released mid-drag, resolved after the walk.
     drop_at: ?dvui.Point.Physical = null,
 
+    /// Layout changes requested from the menu, applied after the dockspace
+    /// walk: dvui treats the layout tree as immutable while it is open.
+    pending_show: ?[]const u8 = null,
+    pending_reset: bool = false,
+
     quit: bool = false,
 
-    pub fn init(gpa: Allocator, world: *World, tree: *Hierarchy, doc: *Document) Editor {
+    pub fn init(
+        gpa: Allocator,
+        io: std.Io,
+        world: *World,
+        tree: *Hierarchy,
+        doc: *Document,
+        layout: *dvui.DockingWidget.Layout.DockLayout,
+    ) Editor {
         return .{
             .gpa = gpa,
+            .io = io,
             .world = world,
             .tree = tree,
             .doc = doc,
+            .layout = layout,
             .scratch = .init(gpa),
+            .log_arena = .init(gpa),
         };
     }
 
     pub fn deinit(self: *Editor) void {
         self.expanded.deinit(self.gpa);
         self.rows.deinit(self.gpa);
+        self.messages.deinit(self.gpa);
+        self.log_arena.deinit();
         self.scratch.deinit();
         self.* = undefined;
+    }
+
+    /// Appends a line to the output panel. Silently drops the message if it
+    /// cannot be stored — losing a log line must never take the editor down.
+    pub fn log(self: *Editor, comptime fmt: []const u8, args: anytype) void {
+        // Bounded, so a long session cannot grow the arena without limit.
+        if (self.messages.items.len >= 500) {
+            self.messages.clearRetainingCapacity();
+            _ = self.log_arena.reset(.retain_capacity);
+        }
+        const text = std.fmt.allocPrint(self.log_arena.allocator(), fmt, args) catch return;
+        self.messages.append(self.gpa, text) catch {};
     }
 
     pub fn expand(self: *Editor, id: NodeId) Allocator.Error!void {
@@ -126,11 +166,37 @@ pub fn frame(ed: *Editor) Allocator.Error!void {
 
     try toolbar(ed);
 
-    var split = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .both });
-    defer split.deinit();
+    // dvui owns the docking: dragging tabs between panels, splitting, floating
+    // and closing are all its behaviour. What is ours is which panels exist,
+    // what they draw, and where the arrangement is kept between sessions.
+    var dock = dvui.dockspace(@src(), .{
+        .layout = ed.layout,
+        .panelInfo = panelInfo,
+        .panel_background = .{
+            .background = true,
+            .border = dvui.Rect.all(1),
+            .margin = dvui.Rect.all(2),
+        },
+    }, .{ .expand = .both });
+    defer dock.deinit();
 
-    try treePanel(ed);
-    try inspectorPanel(ed);
+    while (dock.panel()) |panel| {
+        defer panel.end();
+
+        if (std.mem.eql(u8, panel.id, layout_mod.panel_scene)) {
+            try treePanel(ed);
+        } else if (std.mem.eql(u8, panel.id, layout_mod.panel_inspector)) {
+            try inspectorPanel(ed);
+        } else if (std.mem.eql(u8, panel.id, layout_mod.panel_output)) {
+            try outputPanel(ed);
+        } else {
+            dvui.label(@src(), "unknown panel '{s}'", .{panel.id}, .{});
+        }
+    }
+}
+
+fn panelInfo(id: dvui.DockingWidget.Layout.PanelId) dvui.DockingWidget.PanelInfo {
+    return .{ .title = id, .closable = true };
 }
 
 // --- toolbar -------------------------------------------------------------
@@ -142,6 +208,10 @@ fn toolbar(ed: *Editor) Allocator.Error!void {
         .margin = .all(4),
     });
     defer bar.deinit();
+
+    if (dvui.button(@src(), "Save", .{}, .{})) {
+        saveScene(ed);
+    }
 
     if (dvui.button(@src(), "Add Node", .{}, .{})) {
         try addNode(ed);
@@ -155,6 +225,8 @@ fn toolbar(ed: *Editor) Allocator.Error!void {
             ed.doc.deleteNode(doomed) catch {};
         }
     }
+
+    try panelsMenu(ed);
 
     _ = dvui.spacer(@src(), .{ .expand = .horizontal });
 
@@ -176,6 +248,65 @@ fn toolbar(ed: *Editor) Allocator.Error!void {
     if (dvui.button(@src(), redo_label, .{}, .{})) {
         ed.doc.redo() catch {};
         try pruneSelection(ed);
+    }
+}
+
+pub const default_scene_path = "untitled.tscn";
+
+/// Writes the scene back to where it came from. Reports into the output panel
+/// rather than stderr, since the editor is the thing being used.
+pub fn saveScene(ed: *Editor) void {
+    if (ed.root == .none) {
+        ed.log("save: nothing to save", .{});
+        return;
+    }
+    const root = ed.doc.entityOf(ed.root) orelse {
+        ed.log("save: the scene root has gone missing", .{});
+        return;
+    };
+    const path = ed.scene_path orelse default_scene_path;
+
+    strata.scene.loader.saveFile(
+        ed.gpa,
+        ed.io,
+        ed.world,
+        ed.doc.reg,
+        root,
+        .cwd(),
+        path,
+    ) catch |err| {
+        ed.log("save failed: {s}: {s}", .{ path, @errorName(err) });
+        return;
+    };
+
+    ed.scene_path = path;
+    ed.log("saved {s}", .{path});
+}
+
+/// Re-adds panels the user has closed, and resets the arrangement.
+fn panelsMenu(ed: *Editor) Allocator.Error!void {
+    var m = dvui.menu(@src(), .horizontal, .{});
+    defer m.deinit();
+
+    const r = dvui.menuItemLabel(@src(), "Panels", .{ .submenu = true }, .{}) orelse return;
+
+    var fw = dvui.floatingMenu(@src(), .{ .from = r }, .{});
+    defer fw.deinit();
+
+    for (layout_mod.all_panels, 0..) |panel, i| {
+        if (ed.layout.findPanel(panel) != null) continue;
+        const label = try std.fmt.allocPrint(ed.scratch.allocator(), "Show {s}", .{panel});
+        if (dvui.menuItemLabel(@src(), label, .{}, .{ .id_extra = i, .expand = .horizontal }) != null) {
+            fw.close();
+            // Queued: dockspace treats the layout as immutable while open, and
+            // the toolbar runs before it.
+            ed.pending_show = panel;
+        }
+    }
+
+    if (dvui.menuItemLabel(@src(), "Reset Layout", .{}, .{ .expand = .horizontal }) != null) {
+        fw.close();
+        ed.pending_reset = true;
     }
 }
 
@@ -208,16 +339,6 @@ fn addNode(ed: *Editor) Allocator.Error!void {
 // --- tree ----------------------------------------------------------------
 
 fn treePanel(ed: *Editor) Allocator.Error!void {
-    var panel = dvui.box(@src(), .{ .dir = .vertical }, .{
-        .expand = .vertical,
-        .min_size_content = .{ .w = 240 },
-        .background = true,
-        .margin = .all(4),
-    });
-    defer panel.deinit();
-
-    dvui.label(@src(), "Scene", .{}, .{ .font = dvui.themeGet().font_heading });
-
     var scroll = dvui.scrollArea(@src(), .{}, .{ .expand = .both });
     defer scroll.deinit();
 
@@ -448,15 +569,6 @@ fn handleRowEvents(ed: *Editor, row: *dvui.ButtonWidget, id: NodeId) void {
 // --- inspector -----------------------------------------------------------
 
 fn inspectorPanel(ed: *Editor) Allocator.Error!void {
-    var panel = dvui.box(@src(), .{ .dir = .vertical }, .{
-        .expand = .both,
-        .background = true,
-        .margin = .all(4),
-    });
-    defer panel.deinit();
-
-    dvui.label(@src(), "Inspector", .{}, .{ .font = dvui.themeGet().font_heading });
-
     const id = ed.selected;
     const e = ed.doc.entityOf(id) orelse {
         dvui.label(@src(), "(nothing selected)", .{}, .{});
@@ -474,6 +586,19 @@ fn inspectorPanel(ed: *Editor) Allocator.Error!void {
     }
 
     try addComponentSection(ed, id, e);
+}
+
+fn outputPanel(ed: *Editor) Allocator.Error!void {
+    var scroll = dvui.scrollArea(@src(), .{}, .{ .expand = .both });
+    defer scroll.deinit();
+
+    if (ed.messages.items.len == 0) {
+        dvui.label(@src(), "(nothing yet)", .{}, .{});
+        return;
+    }
+    for (ed.messages.items, 0..) |message, i| {
+        dvui.label(@src(), "{s}", .{message}, .{ .id_extra = i, .expand = .horizontal });
+    }
 }
 
 fn nameSection(ed: *Editor, id: NodeId, e: Entity) Allocator.Error!void {
@@ -733,6 +858,7 @@ const Fixture = struct {
     tree: Hierarchy,
     doc: Document,
     ed: Editor,
+    dock: dvui.DockingWidget.Layout.DockLayout,
     gpa: Allocator,
 
     fn init(gpa: Allocator) !*Fixture {
@@ -742,10 +868,11 @@ const Fixture = struct {
             .tree = .empty,
             .doc = undefined,
             .ed = undefined,
+            .dock = try layout_mod.buildDefault(gpa),
             .gpa = gpa,
         };
         self.doc = .init(gpa, &self.world, &self.tree, strata.scene.builtin_registry);
-        self.ed = .init(gpa, &self.world, &self.tree, &self.doc);
+        self.ed = .init(gpa, std.testing.io, &self.world, &self.tree, &self.doc, &self.dock);
         return self;
     }
 
@@ -753,6 +880,7 @@ const Fixture = struct {
         const gpa = self.gpa;
         self.ed.deinit();
         self.doc.deinit();
+        self.dock.deinit();
         self.tree.deinit(gpa);
         self.world.deinit();
         gpa.destroy(self);

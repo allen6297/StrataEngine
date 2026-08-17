@@ -230,6 +230,17 @@ ordered insert. Putting a node back under its old parent is not enough if
 it lands at the end of a list it used to sit in the middle of; sibling
 order is authoring data.
 
+**Panels are docked, not fixed.** Scene tree, inspector and output are
+panels in a dvui dockspace: draggable between sockets, splittable,
+tabbable, floatable and closable. The arrangement is saved to
+`editor-layout.zon` on exit and restored on the next run — ZON because it
+is config with a known schema, which is the line the format rules already
+draw. dvui's own snapshot is a pointer tree that will not serialise, so it
+is converted to a flat index-addressed form on the way to disk. That form
+also validates on the way back: a dangling index, a cycle, or an active
+tab that does not exist is rejected rather than trusted, since the file is
+hand-editable.
+
 **The inspector is generic.** It walks the component registry's field
 table and picks a widget per field kind, so a component added to the
 engine appears in the inspector with no UI work. That is the payoff the
@@ -259,10 +270,15 @@ a drag.
 
 **Checking the editor without a person at the keyboard.** `--frames N`
 bounds a run, `--dump-ui` writes the resolved widget tree as JSON,
-`--screenshot PATH` writes a frame, `--open PATH` loads a scene, and
-`--drag FROM TO` replays a real press/motion/release sequence between two
-tree rows — which is how the gesture path gets exercised rather than only
-the drop arithmetic the unit tests cover.
+`--screenshot PATH` writes a frame, `--open PATH` loads a scene,
+`--save-now` injects Ctrl+S, and `--drag FROM TO` replays a real
+press/motion/release sequence between two tree rows — which is how the
+gesture path gets exercised rather than only the drop arithmetic the unit
+tests cover.
+
+The screenshot is taken between rendering and presenting. Reading pixels
+back afterwards returns whatever the buffer swap left behind, which is
+either the previous frame or nothing at all.
 
 ## | Scripting
 

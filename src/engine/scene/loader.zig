@@ -796,6 +796,76 @@ test "sibling order survives a round trip" {
     try testing.expectEqualStrings(source, w.buffered());
 }
 
+test "a scene round-trips through the filesystem" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+
+    const source =
+        \\[node type="Node2D" name="Root"]
+        \\transform2d/position = (1.5, -2)
+        \\
+        \\[node type="Sprite2D" name="Player" parent="."]
+        \\sprite/frame = 3
+        \\label/text = "on disk"
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "scene.tscn", .data = source });
+
+    var first: Fixture = .init(testing.allocator);
+    defer first.deinit();
+
+    var diag: Diagnostic = .{};
+    var scene = try loadFile(
+        testing.allocator,
+        io,
+        &first.world,
+        &first.tree,
+        test_registry,
+        tmp.dir,
+        "scene.tscn",
+        &diag,
+    );
+    defer scene.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(u16, 3), first.world.get(Sprite, scene.find("Player").?).?.frame);
+    try testing.expectEqualStrings("on disk", first.world.get(Label, scene.find("Player").?).?.text);
+
+    try saveFile(
+        testing.allocator,
+        io,
+        &first.world,
+        test_registry,
+        scene.root,
+        tmp.dir,
+        "out.tscn",
+    );
+
+    const written = try tmp.dir.readFileAlloc(io, "out.tscn", testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(written);
+    try testing.expectEqualStrings(source, written);
+}
+
+test "loading a missing file reports rather than crashing" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var f: Fixture = .init(testing.allocator);
+    defer f.deinit();
+
+    var diag: Diagnostic = .{};
+    try testing.expectError(error.FileNotFound, loadFile(
+        testing.allocator,
+        std.testing.io,
+        &f.world,
+        &f.tree,
+        test_registry,
+        tmp.dir,
+        "nope.tscn",
+        &diag,
+    ));
+}
+
 test "a scene loaded into a world propagates transforms" {
     var f: Fixture = .init(testing.allocator);
     defer f.deinit();

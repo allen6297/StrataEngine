@@ -18,6 +18,7 @@ const dvui = @import("dvui");
 const strata = @import("Strata");
 
 const document = @import("document.zig");
+const layout_mod = @import("layout.zig");
 const ui = @import("ui.zig");
 
 const Document = document.Document;
@@ -35,11 +36,8 @@ pub const Options = struct {
     /// frame. The editor has no person at the keyboard under test, so this is
     /// how its layout gets checked.
     dump_ui: ?*std.Io.Writer = null,
-    /// Write frame `frames - 1` to this path as a BMP. Same purpose as
-    /// `dump_ui`: checking the editor without a person in front of it.
-    ///
-    /// Reading pixels back after the present returns the previous buffer, so
-    /// the capture happens one iteration later than the frame it shows.
+    /// Write the last frame to this path as a BMP. Same purpose as `dump_ui`:
+    /// checking the editor without a person in front of it.
     screenshot: ?[:0]const u8 = null,
     /// Scene file to open. Without one the editor starts on a bare root.
     open: ?[]const u8 = null,
@@ -47,6 +45,9 @@ pub const Options = struct {
     /// the real press/motion/release sequence, so it exercises the gesture
     /// path rather than only the drop arithmetic the unit tests cover.
     scripted_drag: ?[2]u32 = null,
+    /// Inject Ctrl+S, so the save path can be exercised without a person to
+    /// click the button.
+    scripted_save: bool = false,
 };
 
 pub fn run(gpa: Allocator, options: Options) !void {
@@ -60,7 +61,19 @@ pub fn run(gpa: Allocator, options: Options) !void {
     var doc: Document = .init(gpa, &world, &tree, strata.scene.builtin_registry);
     defer doc.deinit();
 
-    var editor: Editor = .init(gpa, &world, &tree, &doc);
+    // A saved arrangement wins over the default; a missing or unreadable one
+    // falls back rather than refusing to start.
+    var layout = blk: {
+        if (layout_mod.load(gpa, options.io, .cwd(), layout_mod.layout_file)) |maybe| {
+            if (maybe) |saved| break :blk saved;
+        } else |err| {
+            std.log.warn("ignoring {s}: {s}", .{ layout_mod.layout_file, @errorName(err) });
+        }
+        break :blk try layout_mod.buildDefault(gpa);
+    };
+    defer layout.deinit();
+
+    var editor: Editor = .init(gpa, options.io, &world, &tree, &doc, &layout);
     defer editor.deinit();
 
     // The loaded scene owns the strings its nodes borrow, so it has to outlive
@@ -84,7 +97,9 @@ pub fn run(gpa: Allocator, options: Options) !void {
             return err;
         };
         editor.root = try doc.adopt(opened.?.root);
+        editor.scene_path = path;
         try expandAll(&editor, editor.root);
+        editor.log("opened {s}", .{path});
     } else {
         // A scene has to start somewhere, and an editor with no root has
         // nothing to hang Add Node off.
@@ -113,17 +128,16 @@ pub fn run(gpa: Allocator, options: Options) !void {
     });
     defer win.deinit();
 
+    // Saved on the way out so the next session opens where this one left off.
+    defer layout_mod.save(&layout, gpa, options.io, .cwd(), layout_mod.layout_file) catch |err| {
+        std.log.warn("could not save {s}: {s}", .{ layout_mod.layout_file, @errorName(err) });
+    };
+
     var interrupted = false;
     var frames: u32 = 0;
-    // One extra iteration so the screenshot's read-back lands on the frame the
-    // caller asked for rather than the one before it.
-    const iterations = if (options.frames != 0 and options.screenshot != null)
-        options.frames + 1
-    else
-        options.frames;
 
     while (window_open and !editor.quit) {
-        const last_frame = iterations != 0 and frames + 1 >= iterations;
+        const last_frame = options.frames != 0 and frames + 1 >= options.frames;
         // Arming has to happen before begin: capture covers the build phase of
         // the frame that follows.
         if (options.dump_ui != null and last_frame) dvui.debug.captureFrame();
@@ -136,9 +150,14 @@ pub fn run(gpa: Allocator, options: Options) !void {
         if (options.scripted_drag) |rows| {
             try scriptDrag(&win, &editor, rows[0], rows[1], frames);
         }
+        // Late enough to land after a scripted drag has completed.
+        if (options.scripted_save and frames == 8) {
+            _ = try win.addEventKey(.{ .code = .s, .action = .down, .mod = .lcontrol });
+        }
 
         handleShortcuts(&editor);
         try ui.frame(&editor);
+        applyPendingLayout(gpa, &editor, &layout);
 
         // The editor mutates through Document, which writes straight to the
         // world; the frame step is still what brings the depth index and world
@@ -150,17 +169,25 @@ pub fn run(gpa: Allocator, options: Options) !void {
             .gpa = gpa,
         }) catch {};
 
+        // The capture has to sit between rendering and presenting: reading
+        // pixels back after the present returns whatever the swap left behind,
+        // which is either the previous frame or nothing at all. `end` skips the
+        // draw when `endRendering` has already run, then presents as usual.
+        if (options.screenshot) |path| {
+            if (last_frame) {
+                win.endRendering(.{});
+                saveScreenshot(&backend, path);
+            }
+        }
+
         const end_micros = try win.end(.{});
 
         if (options.dump_ui) |writer| {
             if (last_frame) try dvui.debug.dumpFrame(writer, .{});
         }
-        if (options.screenshot) |path| {
-            if (last_frame) saveScreenshot(&backend, path);
-        }
 
         frames += 1;
-        if (iterations != 0 and frames >= iterations) break;
+        if (options.frames != 0 and frames >= options.frames) break;
 
         // dvui renders on demand, so the normal path blocks until something
         // happens. A frame-limited run has nobody to generate events, so it
@@ -222,6 +249,29 @@ fn saveScreenshot(backend: *dvui.backend, path: [:0]const u8) void {
     }
 }
 
+fn applyPendingLayout(gpa: Allocator, editor: *Editor, layout: *dvui.DockingWidget.Layout.DockLayout) void {
+    if (editor.pending_reset) {
+        editor.pending_reset = false;
+        editor.pending_show = null;
+        if (layout_mod.buildDefault(gpa)) |fresh| {
+            layout.deinit();
+            layout.* = fresh;
+        } else |err| {
+            editor.log("could not reset the layout: {s}", .{@errorName(err)});
+        }
+        return;
+    }
+
+    if (editor.pending_show) |panel| {
+        editor.pending_show = null;
+        // Splitting the root gives the panel somewhere to land without
+        // guessing which leaf the user wanted it beside.
+        layout.splitLeaf(layout.root, .bottom, panel) catch |err| {
+            editor.log("could not show {s}: {s}", .{ panel, @errorName(err) });
+        };
+    }
+}
+
 /// Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z, consumed before any widget sees them.
 fn handleShortcuts(editor: *Editor) void {
     for (dvui.events()) |*event| {
@@ -247,6 +297,10 @@ fn handleShortcuts(editor: *Editor) void {
                 event.handled = true;
                 editor.doc.redo() catch {};
                 pruneSelection(editor);
+            },
+            .s => {
+                event.handled = true;
+                ui.saveScene(editor);
             },
             else => {},
         }

@@ -8,6 +8,7 @@ const std = @import("std");
 pub const document = @import("document.zig");
 pub const ui = @import("ui.zig");
 pub const app = @import("app.zig");
+pub const layout = @import("layout.zig");
 
 pub const Document = document.Document;
 pub const NodeId = document.NodeId;

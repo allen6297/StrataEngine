@@ -14,6 +14,7 @@ const Options = struct {
     screenshot: ?[:0]const u8 = null,
     open: ?[]const u8 = null,
     scripted_drag: ?[2]u32 = null,
+    scripted_save: bool = false,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -46,6 +47,8 @@ pub fn main(init: std.process.Init) !void {
                 try std.fmt.parseInt(u32, args[i + 1], 10),
             };
             i += 1;
+        } else if (std.mem.eql(u8, arg, "--save-now")) {
+            options.scripted_save = true;
         } else if (std.mem.eql(u8, arg, "--open")) {
             i += 1;
             if (i == args.len) return error.MissingScenePath;
@@ -69,6 +72,7 @@ pub fn main(init: std.process.Init) !void {
             .screenshot = options.screenshot,
             .open = options.open,
             .scripted_drag = options.scripted_drag,
+            .scripted_save = options.scripted_save,
         });
         if (options.dump_ui) try stdout.flush();
         return;
