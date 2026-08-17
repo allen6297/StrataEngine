@@ -1,0 +1,244 @@
+# Strata
+
+A Godot-like game engine. 2D and 3D, built-in editor, own scripting language.
+
+> **Status:** early. Nothing here is stable yet.
+
+## | Dependencies
+
+| Library   | Implementation                       |
+|-----------|--------------------------------------|
+| Zig       | Engine implementation language       |
+| SDL 3     | Window, input, GPU                   |
+| zphysics  | 3D physics — Jolt + JoltC bindings   |
+| Box2D 3.x | 2D physics — C API, via `@cImport`   |
+| dvui      | Editor UI — **temporary**, see below |
+
+RoseGold is the scripting language, developed alongside Strata in its own
+repo and pulled in as a `build.zig.zon` dependency. The engine reaches it
+through a narrow embedding API, which keeps the boundary honest and lets
+RoseGold have users other than Strata. Cross-cutting changes cost two
+commits; a local path override covers stretches of heavy iteration.
+
+**On dvui:** scaffolding only. Once Strata's own UI nodes can host the
+editor, the editor moves onto them and dvui is dropped — maintaining two
+UI systems for one product isn't worth it.
+
+## | Architecture
+
+Strata uses a **scene tree for authoring, ECS for runtime**.
+
+- **Scene tree** — what you edit and what gets serialized. A node has a
+  name, children, and a set of components. Node types (`Sprite2D`,
+  `Area2D`, ...) are named component bundles, not classes.
+- **ECS** — what runs. On scene load the tree is walked once and each
+  node becomes an entity. Systems iterate components directly.
+
+```
+Node          ->  Entity + Transform
+  Sprite2D    ->  Entity + Transform + Sprite   + Parent(root)
+  Area2D      ->  Entity + Transform + Collider + Parent(root)
+```
+
+### Entity storage
+
+Sparse sets, EnTT-style: per component type, a sparse index array into a
+dense packed array. Single-component iteration is contiguous.
+Multi-component queries iterate the smallest dense set and probe the
+others, so locality is lost on the join, not on the iteration. If a
+specific hot pair earns it later, it gets a grouped/owned view without
+changing the storage model.
+
+Archetypes were considered and rejected. Their win arrives at 100k+
+entities and a Godot-like engine runs thousands. Against that, every
+inspector "Add Component" click is an archetype move, and
+`has_component` — which the inspector calls constantly while drawing — is
+O(1) in a sparse set and a lookup-plus-scan in archetypes.
+
+Removal is swap-and-pop, so **a dense index is never valid across a frame
+boundary; the entity handle is the only stable reference.** That rule is
+also what keeps grouped views available later, since a group reorders
+dense arrays underneath anything holding an index.
+
+### Transform hierarchy
+
+`Transform2D` and `Transform3D` are separate components over one shared
+hierarchy. Parent links, depth, and the cycle rules are about tree shape,
+not about matrices, so the tree stays single while propagation becomes one
+generic pass instantiated per transform type. A node whose parent holds no
+transform of the same type is a root for that type — which makes parenting
+a 2D node under a 3D one meaningless rather than ill-defined, and leaves
+the editor to disallow it.
+
+Depth bucketing. Each entity stores `depth: u8` in its shared hierarchy
+node — not in either transform, which is where it would have gone had
+there been only one — and the world keeps a list of entities per depth
+level. Propagation runs level 0, then 1, then 2: each entity writes only
+its own world transform and reads only its parent's, which was finalized
+in the previous level. Within a level the order is irrelevant, so levels
+parallelize.
+
+Reparenting recomputes depth for the moved subtree only, and only when
+the depth actually changed. Max depth is capped at 64. Reparenting a node
+under its own descendant is checked and rejected — it's the crash you hit
+in week one of using the editor.
+
+Depth buckets are a separate index, not the storage layout.
+Hierarchy-ordered storage is the one option sparse sets rule out, and
+it's the one you don't want anyway: every insert becomes an array shift.
+
+Entities carry child links (first-child / next-sibling, plus last-child
+and prev-sibling so appending and unlinking are both O(1)) as well as
+`Parent`. Recomputing a moved subtree's depth needs downward traversal,
+and sibling order is authoring data — it drives the tree view and
+serialization order. That ordering is distinct from the depth buckets,
+which are deliberately unordered within a level.
+
+The buckets themselves are rebuilt rather than maintained incrementally:
+`setParent` keeps `depth` correct, so the index is a flat pass over the
+node pool's dense array on the frames where something structural changed.
+Incremental bucket maintenance is available later if it ever measures.
+
+### Rules
+
+- The tree owns structure. The ECS owns state.
+- Entity IDs are runtime-only and regenerated on every load. Scene files
+  never contain them.
+- Entity IDs are generational (index + generation), so a freed slot can't
+  be mistaken for a live one.
+- Structural changes go through a command buffer and apply at frame
+  boundaries, never mid-iteration. Under sparse sets that covers
+  component add/remove as well as spawn, free, and reparent: removal
+  swap-pops the dense array, which would otherwise let a forward iterator
+  walk past a live entity.
+- `name -> entity` lookup is runtime infrastructure. `NodePath`
+  properties resolve to entity handles at load; dynamic lookups use a
+  per-scene name map. Only the reverse (`entity -> node`) is editor-only.
+
+## | Scene format
+
+Text, flat, `.tscn`-shaped. One section per node, one line per property:
+
+```
+[node type="Sprite2D" name="Player" parent="."]
+transform/position = (0, 32)
+sprite/texture = asset("a3f9e2c1")
+```
+
+Flat is the whole point. A nested format reindents an entire block when a
+subtree moves and git reports it as a large rewrite; here a reparent
+changes one line. The parser is an INI variant — a day's work, and Strata
+owns the error messages, which matters when someone hand-edits a scene.
+
+The node type name is persisted, not re-derived from the component set.
+Re-derivation is ambiguous once bundles overlap, and it loses information
+outright: a node can carry components beyond its bundle (a `Script` added
+to a `Sprite2D`), so the component set no longer identifies the type.
+Bundles are a creation-time template, nothing more. The type name is also
+what the tree view and Add Node menu display. One string per node.
+
+Two constraints fall out of addressing nodes by name path:
+
+- Sibling names must be unique. The editor enforces it at create and
+  rename time (`Enemy`, `Enemy2`), or paths go ambiguous and scenes stop
+  round-tripping.
+- Sections are written parent-before-child, so loading is single-pass.
+
+ZON stays for project config and `.import` sidecars, where the schema is
+known. It's a poor fit for scenes: `std.zon`'s runtime API deserializes
+into known types, and a scene is heterogeneous nodes with arbitrary
+component sets — precisely the schema-unknown case, which would land in a
+`Value` tree anyway.
+
+## | Scripting
+
+RoseGold attaches as a `Script` component. A script system iterates
+entities with scripts and calls into the VM.
+
+Scripts can read and write components on their own entity, spawn, and
+query. They do not get the whole engine.
+
+Scripting needs the embedding API working, not the language finished.
+`create VM -> load bytecode -> call function -> read/write host struct`
+comes before syntax settles.
+
+The shape of that boundary is set by marshalling rather than lifecycle.
+Turning a RoseGold value into a component field needs a type registry on
+the engine side for the VM to interrogate, and that registry decides
+whether component fields can be added without touching VM code.
+
+## | Physics
+
+Two servers, `PhysicsServer2D` and `PhysicsServer3D`, behind an interface
+from the first line of physics code. 2D and 3D means two backends
+regardless, so the abstraction isn't a choice — it's forced by the same
+constraint that forced Godot's.
+
+The interface speaks Strata's own types (`Vec3`, `Entity`). If Jolt's
+types reach past it, the 2D/3D symmetry breaks and the backend stops
+being replaceable.
+
+3D goes through zphysics, which ships Zig bindings plus JoltC as a Zig
+build package, with `use_double_precision` and
+`enable_cross_platform_determinism` options. Jolt's C++ surface is far too
+large to hand-wrap, and JoltC is already maintained across the Rust, C#,
+and Zig ecosystems. Box2D 3.x is a C API and needs no wrapper at all.
+
+Jolt identifies bodies by `BodyID` and hands them back in contact
+callbacks, so the runtime keeps `BodyID -> Entity` alongside its name
+map — the same problem as node/entity, solved the same way.
+
+## | Design decisions
+
+**Scope** — 2D and 3D. Separate renderers, separate physics servers,
+shared scene tree and ECS.
+
+**Editor** — built in (`strata --editor`). Written in Zig, but on top of
+Strata's own scene tree and UI nodes, so the editor dogfoods the engine.
+RoseGold is for editor plugins, not for the editor itself.
+
+**Assets** — referenced by stable ID, not by path. Each imported asset
+gets a `.import` sidecar holding its ID, so files can be moved and
+renamed without breaking scenes.
+
+**UI** — engine UI nodes for in-game UI, separate from the editor's
+concerns: anchoring, controller focus, per-project theming.
+
+**Export** — a prebuilt `strata_runtime` binary plus a pack file holding
+scenes, assets, and compiled RoseGold bytecode. Single-file export
+appends the pack to a copy of the runtime and writes the offset in the
+trailing 8 bytes; at startup the runtime seeks `EOF-8`, and falls back to
+a `game.pck` beside the executable. Appending invalidates code signatures
+on macOS and Windows, so export re-signs afterward.
+
+Zig cross-compiles anywhere from anywhere, so the runtime is built on
+demand at export time. No downloadable export templates.
+
+## | Build order
+
+1. Entity storage
+2. Transform hierarchy
+3. Scene load (tree -> entities)
+4. Editor tree + inspector
+5. Scripting
+
+Transform hierarchy comes before the editor. Depth bucketing keeps it out
+of the storage layout, so it can no longer force entity storage to
+change, but it's still what exercises the command buffer and the child
+links hardest — and the editor's tree view sits directly on top of it.
+
+## | Known hard parts
+
+- **Reparenting** — settled in shape (depth buckets, subtree recompute,
+  cycle check), but it's still where ordering, child links, and the
+  command buffer all have to agree at once.
+- **Runtime spawns** — entities created from script have no node.
+  Whether the editor shows them is an open question.
+- **Instanced scenes with property overrides** — deferred. v1 inlines.
+
+## | Non-goals
+
+- Consoles (v0)
+- Visual scripting (shaders only v2)
+- Networking (v1)
+- Web export (v1)

@@ -1,0 +1,19 @@
+//! Strata engine root module.
+
+const std = @import("std");
+
+pub const ecs = @import("ecs.zig");
+pub const math = @import("math.zig");
+pub const scene = @import("scene.zig");
+
+pub const Entity = ecs.Entity;
+pub const World = ecs.World;
+pub const CommandBuffer = scene.CommandBuffer;
+pub const Hierarchy = scene.Hierarchy;
+pub const Node = scene.Node;
+pub const Transform2D = scene.Transform2D;
+pub const Transform3D = scene.Transform3D;
+
+test {
+    std.testing.refAllDecls(@This());
+}
