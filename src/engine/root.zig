@@ -8,6 +8,7 @@ pub const scene = @import("scene.zig");
 pub const platform = @import("platform.zig");
 pub const app = @import("app.zig");
 pub const assets = @import("assets.zig");
+pub const physics = @import("physics.zig");
 pub const render = @import("render.zig");
 pub const scripting = @import("scripting.zig");
 pub const pack = @import("pack.zig");

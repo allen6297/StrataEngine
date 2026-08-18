@@ -178,9 +178,9 @@ pub const Affine2D = struct {
 
     pub const identity: Affine2D = .{};
 
-    pub fn fromTRS(position: Vec2, rotation: f32, scale: Vec2) Affine2D {
-        const c = @cos(rotation);
-        const s = @sin(rotation);
+    pub fn fromTRS(position: Vec2, angle: f32, scale: Vec2) Affine2D {
+        const c = @cos(angle);
+        const s = @sin(angle);
         return .{
             .x = Vec2.init(c, s).scaled(scale.x),
             .y = Vec2.init(-s, c).scaled(scale.y),
@@ -203,6 +203,34 @@ pub const Affine2D = struct {
             .x = a.basisXform(b.x),
             .y = a.basisXform(b.y),
             .origin = a.xform(b.origin),
+        };
+    }
+
+    /// The angle the basis rotates by, ignoring scale.
+    ///
+    /// Only meaningful for a basis built from `fromTRS`; a sheared one has no
+    /// single rotation, and nothing in the engine produces shear.
+    pub fn rotation(t: Affine2D) f32 {
+        return std.math.atan2(t.x.y, t.x.x);
+    }
+
+    /// The transform that undoes this one.
+    ///
+    /// Returns identity for a degenerate basis rather than infinities: a zero
+    /// scale is something a user can type into the inspector, and it should
+    /// leave a child where it is rather than send it to NaN.
+    pub fn inverse(t: Affine2D) Affine2D {
+        const det = t.x.x * t.y.y - t.y.x * t.x.y;
+        if (@abs(det) < 1e-12) return .identity;
+        const inv = 1 / det;
+
+        // Inverse of the 2x2 basis, held column-wise like the forward one.
+        const bx: Vec2 = .init(t.y.y * inv, -t.x.y * inv);
+        const by: Vec2 = .init(-t.y.x * inv, t.x.x * inv);
+        return .{
+            .x = bx,
+            .y = by,
+            .origin = bx.scaled(-t.origin.x).add(by.scaled(-t.origin.y)),
         };
     }
 
@@ -331,4 +359,31 @@ test "quaternion product matches composed rotation matrices" {
     try testing.expect(from_quat.c0.approxEql(from_mats.c0, eps));
     try testing.expect(from_quat.c1.approxEql(from_mats.c1, eps));
     try testing.expect(from_quat.c2.approxEql(from_mats.c2, eps));
+}
+
+test "an affine inverse undoes the transform" {
+    const t: Affine2D = .fromTRS(.init(12, -4), 0.9, .init(2, 3));
+    const back = t.inverse();
+
+    // Round-tripping a point is the property that matters; comparing matrices
+    // would pass on a transpose that happens to look right.
+    for ([_]Vec2{ .init(0, 0), .init(5, 7), .init(-3, 100) }) |p| {
+        try std.testing.expect(back.xform(t.xform(p)).approxEql(p, 1e-3));
+    }
+    try std.testing.expect(t.mul(back).approxEql(.identity, 1e-4));
+}
+
+test "a degenerate basis inverts to identity rather than NaN" {
+    // A zero scale is a value someone can type into the inspector.
+    const flat: Affine2D = .fromTRS(.init(3, 4), 0.5, .init(0, 1));
+    const back = flat.inverse();
+    try std.testing.expect(back.approxEql(.identity, 1e-6));
+    try std.testing.expect(!std.math.isNan(back.origin.x));
+}
+
+test "rotation reads back the angle a transform was built with" {
+    for ([_]f32{ 0, 0.5, -1.2, 3.0 }) |angle| {
+        const t: Affine2D = .fromTRS(.init(1, 2), angle, .init(3, 3));
+        try std.testing.expectApproxEqAbs(angle, t.rotation(), 1e-5);
+    }
 }

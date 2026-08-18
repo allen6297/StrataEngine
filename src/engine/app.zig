@@ -4,12 +4,25 @@
 //! the contract the rest of the engine is written against:
 //!
 //!     input -> systems/scripts -> command flush -> hierarchy refresh
-//!           -> transform propagate -> render
+//!           -> transform propagate -> physics -> transform propagate
+//!           -> render
 //!
 //! The flush has to land after all systems and before propagation. A reparent
 //! queued by a script during the systems stage must be visible to the depth
 //! index in the same frame; flush it later and every such change lags by a
 //! frame, which is close to impossible to diagnose from the symptom.
+//!
+//! Physics sits between two propagations because it reads world transforms
+//! and writes local ones. The first brings the world matrices up to date with
+//! whatever scripts and the command flush just changed; the second folds the
+//! solver's answer back in. The second only runs when there is a server, so a
+//! world without physics still propagates exactly once.
+//!
+//! Physics also runs on a fixed timestep rather than the frame interval. A
+//! solver fed a variable dt gives different answers on different machines and
+//! behaves worst exactly when the frame rate is worst — a dropped frame
+//! becomes a body tunnelling through a floor. `Clock` turns however long the
+//! frame took into a whole number of fixed ticks.
 //!
 //! `step` is the mutating part of that order, kept free of any window or
 //! renderer so it can be driven headlessly — by tests now, and by the
@@ -20,10 +33,44 @@ const Allocator = std.mem.Allocator;
 
 const ecs = @import("ecs.zig");
 const scene = @import("scene.zig");
+const physics = @import("physics.zig");
 
 const World = ecs.World;
 const CommandBuffer = scene.CommandBuffer;
 const Hierarchy = scene.Hierarchy;
+
+/// Turns real elapsed time into a whole number of fixed-size ticks.
+///
+/// The leftover is carried, so ticks stay in step with wall clock over time
+/// without any single one being shorter or longer than the rest.
+pub const Clock = struct {
+    /// Seconds per tick. 60Hz, which is what nearly everything else assumes.
+    fixed_dt: f32 = 1.0 / 60.0,
+    /// Most ticks one frame may run. Without a ceiling, a frame that hangs —
+    /// a breakpoint, a window drag, a slow scene load — comes back owing
+    /// hundreds of ticks, and running them all makes the next frame hang too.
+    /// Falling behind in slow motion beats a spiral that never recovers.
+    max_ticks: u32 = 8,
+    accumulated: f32 = 0,
+
+    /// How many ticks `dt` has earned. Call once per frame.
+    pub fn ticks(self: *Clock, dt: f32) u32 {
+        // A negative or absurd dt means the frame clock misbehaved, not that
+        // time really jumped; treat it as one frame's worth.
+        const safe = if (dt > 0 and dt < 1) dt else self.fixed_dt;
+        self.accumulated += safe;
+
+        var count: u32 = 0;
+        while (self.accumulated >= self.fixed_dt and count < self.max_ticks) : (count += 1) {
+            self.accumulated -= self.fixed_dt;
+        }
+
+        // Dropped ticks are dropped, not banked. Keeping them would guarantee
+        // the ceiling is hit again next frame.
+        if (count == self.max_ticks) self.accumulated = 0;
+        return count;
+    }
+};
 
 /// The mutable state one frame advances.
 pub const Stage = struct {
@@ -31,6 +78,13 @@ pub const Stage = struct {
     tree: *Hierarchy,
     commands: *CommandBuffer,
     gpa: Allocator,
+    /// Absent in the editor, which deliberately does not simulate, and in any
+    /// world that has no bodies.
+    physics: ?*physics.Server2D = null,
+    /// Seconds since the previous frame. Only read when `physics` is set.
+    dt: f32 = 0,
+    /// Owned by the caller so it survives across frames.
+    clock: ?*Clock = null,
 };
 
 pub const StepError = scene.command_buffer.FlushError;
@@ -48,6 +102,20 @@ pub fn step(s: Stage) StepError!void {
     try s.tree.refresh(s.world, s.gpa);
     scene.propagate2D(s.tree, s.world);
     scene.propagate3D(s.tree, s.world);
+
+    if (s.physics) |server| {
+        // Bodies for anything created since the last frame, including by the
+        // flush just above.
+        server.sync(s.world);
+
+        var clock: Clock = .{};
+        const ticker = s.clock orelse &clock;
+        const count = ticker.ticks(s.dt);
+        for (0..count) |_| server.step(s.world, ticker.fixed_dt);
+
+        // Only when the solver actually moved something.
+        if (count > 0) scene.propagate2D(s.tree, s.world);
+    }
 
     return flush_result;
 }
@@ -179,4 +247,84 @@ test "stepping an empty world is a no-op" {
     try step(f.stage());
     try step(f.stage());
     try testing.expectEqual(@as(u8, 0), f.tree.levelCount());
+}
+
+test "a clock turns elapsed time into whole ticks" {
+    var clock: Clock = .{ .fixed_dt = 0.1 };
+
+    try testing.expectEqual(@as(u32, 0), clock.ticks(0.05));
+    // The leftover carries, so two half-ticks make one.
+    try testing.expectEqual(@as(u32, 1), clock.ticks(0.05));
+    try testing.expectEqual(@as(u32, 2), clock.ticks(0.2));
+}
+
+test "a clock does not drift over many frames" {
+    var clock: Clock = .{ .fixed_dt = 1.0 / 60.0 };
+
+    // A frame interval that is not a multiple of the tick: naive truncation
+    // would lose time on every frame and the simulation would run slow.
+    var total: u32 = 0;
+    for (0..1000) |_| total += clock.ticks(1.0 / 144.0);
+
+    const expected = 1000.0 / 144.0 * 60.0;
+    try testing.expect(@abs(@as(f32, @floatFromInt(total)) - expected) < 2);
+}
+
+test "a stalled frame is capped rather than making the next one stall" {
+    var clock: Clock = .{ .fixed_dt = 1.0 / 60.0, .max_ticks = 4 };
+
+    // Half a second owed at 60Hz is thirty ticks; running them all would take
+    // longer than the frame that has to display the result.
+    try testing.expectEqual(@as(u32, 4), clock.ticks(0.5));
+    // And the debt is not carried, or the next frame is capped too.
+    try testing.expectEqual(@as(u32, 0), clock.ticks(0.001));
+}
+
+test "a nonsense dt does not stall or explode the simulation" {
+    var clock: Clock = .{ .fixed_dt = 1.0 / 60.0 };
+
+    // Both are things a frame clock produces in practice: a negative interval
+    // across a clock adjustment, and a huge one across a breakpoint.
+    try testing.expectEqual(@as(u32, 1), clock.ticks(-5));
+    try testing.expectEqual(@as(u32, 1), clock.ticks(10_000));
+}
+
+test "step runs physics on fixed ticks and leaves transforms consistent" {
+    const gpa = testing.allocator;
+    var fixture: Fixture = .init(gpa);
+    defer fixture.deinit();
+
+    var server: physics.Server2D = .init(.{});
+    defer server.deinit();
+    var clock: Clock = .{};
+
+    const e = try fixture.world.create();
+    try fixture.tree.addRoot(&fixture.world, e);
+    _ = try fixture.world.add(e, Transform2D{ .position = .{ .x = 0, .y = 0 } });
+    _ = try fixture.world.add(e, physics.RigidBody2D{});
+    _ = try fixture.world.add(e, physics.CollisionShape2D{ .size = .{ .x = 32, .y = 32 } });
+
+    var stage = fixture.stage();
+    stage.physics = &server;
+    stage.clock = &clock;
+    stage.dt = 1.0 / 60.0;
+
+    for (0..60) |_| try step(stage);
+
+    const t = fixture.world.get(Transform2D, e).?;
+    try testing.expect(t.position.y > 400 and t.position.y < 600);
+    // The world matrix has to agree with the position physics just wrote, or
+    // rendering draws the body a frame behind where it is.
+    try testing.expectEqual(t.position.y, t.world.origin.y);
+}
+
+test "a world without physics propagates exactly as before" {
+    const gpa = testing.allocator;
+    var fixture: Fixture = .init(gpa);
+    defer fixture.deinit();
+
+    const e = try fixture.node(.none, 42);
+    try step(fixture.stage());
+
+    try testing.expectEqual(@as(f32, 42), fixture.world.get(Transform2D, e).?.world.origin.x);
 }

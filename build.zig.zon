@@ -43,6 +43,13 @@
             .url = "git+https://github.com/david-vanderson/dvui#7c597c5564c3f55cdb876f5ea5a55bb7120cdef9",
             .hash = "dvui-0.5.0-dev-AQFJmYBGAQFhUuXUS0U7WFjJ08PUmNUhuzUVr7x7JPZK",
         },
+        // Box2D 3.x: the 2D physics solver. Plain C with a single include
+        // directory, so Zig compiles it directly — no CMake, and it
+        // cross-compiles with everything else.
+        .box2d = .{
+            .url = "https://github.com/erincatto/box2d/archive/refs/tags/v3.1.0.tar.gz",
+            .hash = "N-V-__8AAHG_LADI2L9zkVkRjVzhIv_2TADx6ApONFeB6JF-",
+        },
         // The scripting language, developed alongside Strata in its own repo.
         // Lazy because nothing imports it yet, and because -Drosegold-path
         // replaces it outright when iterating on both at once.

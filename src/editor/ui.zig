@@ -1050,6 +1050,7 @@ fn fieldRow(
         .entity => try referenceField(ed, id, e, info, index),
         .bool => try boolField(ed, id, e, info, index),
         .asset => try assetField(ed, id, e, info, index),
+        .enumeration => try choiceField(ed, id, e, info, index),
         .string => try readOnlyField(ed, e, info, index),
         .int, .uint => try intField(ed, id, e, info, index),
         .float => try scalarField(ed, id, e, info, index),
@@ -1177,6 +1178,26 @@ fn readOnlyField(ed: *Editor, e: Entity, info: *const ComponentInfo, index: usiz
         .expand = .horizontal,
         .gravity_y = 0.5,
     });
+}
+
+/// Picks one of an enum field's variants.
+fn choiceField(ed: *Editor, id: NodeId, e: Entity, info: *const ComponentInfo, index: usize) Allocator.Error!void {
+    const current = info.getField(ed.world, e, index) catch return;
+    const choices = info.fields[index].choices;
+
+    var chosen: usize = 0;
+    for (choices, 0..) |name, i| {
+        if (std.mem.eql(u8, name, current.string)) chosen = i;
+    }
+
+    if (dvui.dropdown(@src(), choices, .{ .choice = &chosen }, .{}, .{
+        .id_extra = fieldKey(info, index, 1),
+        .expand = .horizontal,
+    })) {
+        ed.doc.setField(id, info.name, info.fields[index].name, .{
+            .string = choices[chosen],
+        }) catch {};
+    }
 }
 
 /// Picks an asset from the project library.

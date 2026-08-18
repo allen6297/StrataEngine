@@ -1,5 +1,46 @@
 const std = @import("std");
 
+/// Box2D's translation units. Listed rather than globbed: a glob would depend
+/// on the package contents at build time, and a file appearing or vanishing
+/// upstream should be a visible change here rather than a silent one.
+const box2d_sources = [_][]const u8{
+    "aabb.c",
+    "arena_allocator.c",
+    "array.c",
+    "bitset.c",
+    "body.c",
+    "broad_phase.c",
+    "constraint_graph.c",
+    "contact.c",
+    "contact_solver.c",
+    "core.c",
+    "distance.c",
+    "distance_joint.c",
+    "dynamic_tree.c",
+    "geometry.c",
+    "hull.c",
+    "id_pool.c",
+    "island.c",
+    "joint.c",
+    "manifold.c",
+    "math_functions.c",
+    "motor_joint.c",
+    "mouse_joint.c",
+    "mover.c",
+    "prismatic_joint.c",
+    "revolute_joint.c",
+    "sensor.c",
+    "shape.c",
+    "solver.c",
+    "solver_set.c",
+    "table.c",
+    "timer.c",
+    "types.c",
+    "weld_joint.c",
+    "wheel_joint.c",
+    "world.c",
+};
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -32,6 +73,18 @@ pub fn build(b: *std.Build) void {
     });
     mod.addIncludePath(b.path("src/engine/assets"));
     mod.link_libc = true;
+
+    // Box2D 3.x, compiled from source for the same reason SDL is: exporting to
+    // a target must not depend on a matching prebuilt library existing there.
+    // It is plain C, so this is a file list and an include path.
+    const box2d_dep = b.dependency("box2d", .{});
+    mod.addIncludePath(box2d_dep.path("include"));
+    mod.addIncludePath(box2d_dep.path("src"));
+    mod.addCSourceFiles(.{
+        .root = box2d_dep.path("src"),
+        .files = &box2d_sources,
+        .flags = &.{"-std=gnu17"},
+    });
 
     // Scripting is optional at compile time: the engine has to build whether or
     // not RoseGold is available, since it is a separate project that may be

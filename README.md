@@ -199,6 +199,11 @@ Two constraints fall out of addressing nodes by name path:
   node that appears later in the file, so it happens in a second pass once
   every node exists.
 
+An enum field is written as its variant name (`body_type = "static"`)
+rather than an ordinal, so reordering the Zig enum cannot silently change
+what an existing scene means, and a name no variant answers to is
+reported rather than quietly falling back to the first one.
+
 ZON stays for project config and `.import` sidecars, where the schema is
 known. It's a poor fit for scenes: `std.zon`'s runtime API deserializes
 into known types, and a scene is heterogeneous nodes with arbitrary
@@ -262,7 +267,8 @@ why the pixel format is read from the swapchain rather than assumed.
 ## | Frame
 
     input -> systems/scripts -> command flush -> hierarchy refresh
-          -> transform propagate -> render
+          -> transform propagate -> physics -> transform propagate
+          -> render
 
 The flush lands after all systems and before propagation. A reparent
 queued by a script has to reach the depth index in the same frame;
@@ -272,6 +278,9 @@ impossible to diagnose from the symptom.
 The mutating half of that order is kept free of any window or renderer,
 so it can be driven headlessly — by tests now, and by the exported
 runtime later.
+
+Physics sits between two propagations, and runs on a fixed tick rather
+than the frame interval. Both are explained under Fixed timestep.
 
 ## | Editor
 
@@ -376,6 +385,60 @@ development detail; an exported game should not depend on `art/` having
 existed. The export walks each scene for `asset(...)` values and packs
 only what is referenced, so an unused file costs nothing.
 
+## | Physics
+
+Box2D 3.x for 2D, compiled from source alongside SDL for the same reason:
+exporting to a target must not depend on a matching prebuilt library
+existing there. It is plain C with handle-based ids rather than pointers,
+which suits an ECS — a body id is a small value that lives in a component
+without the engine holding a pointer into the solver's arenas.
+
+The components are the scene's account of what should exist; the server
+owns what actually does. Bodies are rebuilt from the components, never the
+reverse, which is what lets a scene be saved, loaded, or undone without
+the solver knowing anything about it. `sync` creates bodies for components
+that lack one, so a scene load, an undo, and a script spawning a node all
+get the same treatment on the next frame rather than three special cases.
+
+Only the runtime steps the server. The editor deliberately does not: a
+scene that simulated while you edited it would drift away from the file on
+disk, and every nudge of a node would fight gravity.
+
+Scenes are authored in pixels and Box2D works in metres, so the server
+carries a `pixels_per_metre` scale rather than baking one into the
+components. The default is 100, which keeps the solver in the range it was
+tuned for. Gravity is positive-y because scene y grows downward.
+
+The solver works in world space and components store local space, so a
+body's result is pushed back through its parent's inverse. Without that a
+body under a moved parent would have the parent's transform applied twice.
+That is why `Affine2D` gained an inverse.
+
+## | Fixed timestep
+
+Physics runs on a fixed tick, not the frame interval. A solver fed a
+variable dt gives different answers on different machines and behaves
+worst exactly when the frame rate is worst — a dropped frame becomes a
+body tunnelling through a floor. `Clock` turns however long a frame took
+into a whole number of ticks and carries the remainder, so ticks stay in
+step with the wall clock without any one of them being longer.
+
+A frame that stalls — a breakpoint, a window drag, a slow load — comes
+back owing hundreds of ticks. Running them all makes the next frame stall
+too, and the result is a spiral that never recovers, so a ceiling caps
+how many one frame may run and the excess is dropped rather than banked.
+
+This is why physics changed the frame order rather than being appended to
+it:
+
+    input -> systems/scripts -> command flush -> hierarchy refresh
+          -> transform propagate -> physics -> transform propagate
+          -> render
+
+Physics sits between two propagations because it reads world transforms
+and writes local ones. The second only runs when a server is present and
+actually ticked, so a world without physics still propagates once.
+
 ## | Pack file
 
 One blob holding named entries — scenes and assets now, compiled bytecode
@@ -463,31 +526,40 @@ but an older RoseGold whose module root does not expose `vm` and
 `parser`), and `ready`. The middle one exists because a separate project
 on its own cadence will sometimes be behind what the engine wants.
 
-## | Physics
+## | 3D physics, not yet built
 
-Two servers, `PhysicsServer2D` and `PhysicsServer3D`, behind an interface
-from the first line of physics code. 2D and 3D means two backends
-regardless, so the abstraction isn't a choice — it's forced by the same
-constraint that forced Godot's.
+This file used to say the two servers sat behind a shared interface from
+the first line of physics code. They do not: `Server2D` exists and speaks
+Box2D directly. Writing an interface with one implementation would have
+been guessing at what the second one needs, and 2D and 3D differ in more
+than the number of axes — `Server2D` takes a `pixels_per_metre` scale that
+means nothing in 3D, and pushes results back through a 2D affine inverse.
+The shared surface, if there is one, is worth extracting once `Server3D`
+exists to argue with.
 
-The interface speaks Strata's own types (`Vec3`, `Entity`). If Jolt's
-types reach past it, the 2D/3D symmetry breaks and the backend stops
-being replaceable.
+What does hold is that the interface must speak Strata's own types
+(`Vec3`, `Entity`). If Jolt's types reach past the boundary, the 2D/3D
+symmetry breaks and the backend stops being replaceable.
 
 3D goes through zphysics, which ships Zig bindings plus JoltC as a Zig
 build package, with `use_double_precision` and
 `enable_cross_platform_determinism` options. Jolt's C++ surface is far too
 large to hand-wrap, and JoltC is already maintained across the Rust, C#,
-and Zig ecosystems. Box2D 3.x is a C API and needs no wrapper at all.
+and Zig ecosystems. Box2D 3.x is a C API and needed no wrapper at all,
+which is why the 2D side has none.
 
 Jolt identifies bodies by `BodyID` and hands them back in contact
 callbacks, so the runtime keeps `BodyID -> Entity` alongside its name
-map — the same problem as node/entity, solved the same way.
+map — the same problem as node/entity, solved the same way. The 2D side
+already does the smaller version of this: a body id packed into a u64 on
+the component, so the component stays plain data with no C type in its
+layout.
 
 ## | Design decisions
 
 **Scope** — 2D and 3D. Separate renderers, separate physics servers,
-shared scene tree and ECS.
+shared scene tree and ECS. 2D physics is Box2D 3.x and is in; 3D is
+zphysics and is not.
 
 **Editor** — built in (`strata --editor`). Written in Zig, but on top of
 Strata's own scene tree and UI nodes, so the editor dogfoods the engine.

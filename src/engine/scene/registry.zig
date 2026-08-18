@@ -44,6 +44,10 @@ pub const FieldKind = enum {
     asset,
     /// Written as `path("../Player")` and resolved to a handle after load.
     entity,
+    /// A fixed set of named choices, written as the variant name. A name
+    /// rather than an ordinal so reordering the Zig enum cannot silently
+    /// change what an existing scene file means.
+    enumeration,
 
     /// Entity fields cannot travel as a `Value` — a handle means nothing in a
     /// file — so they use the dedicated entity accessors instead.
@@ -55,6 +59,10 @@ pub const FieldKind = enum {
 pub const FieldInfo = struct {
     name: []const u8,
     kind: FieldKind,
+    /// Every variant name, in declaration order. Empty unless `kind` is
+    /// `.enumeration`. The inspector needs the whole set to offer a choice,
+    /// and it is known at comptime, so there is no reason to make it ask.
+    choices: []const []const u8 = &.{},
 };
 
 pub const SnapshotError = error{MissingComponent} || Allocator.Error;
@@ -164,6 +172,11 @@ fn buildComponents(comptime types: anytype) []const ComponentInfo {
 
 fn validateNodeTypes(comptime components: []const ComponentInfo, comptime node_types: []const NodeType) void {
     comptime {
+        // Every node type checks every component name against every registered
+        // component, so the work grows with the product of the two. The default
+        // quota is a loop guard, not a budget, and this loop is bounded by the
+        // registry's own size.
+        @setEvalBranchQuota(20_000);
         for (node_types) |nt| {
             for (nt.components) |wanted| {
                 var found = false;
@@ -236,7 +249,11 @@ fn serializableFields(comptime T: type) []const FieldInfo {
         var out: []const FieldInfo = &.{};
         for (@typeInfo(T).@"struct".fields) |f| {
             if (skipped(T, f.name)) continue;
-            out = out ++ [_]FieldInfo{.{ .name = f.name, .kind = kindOf(T, f.name, f.type) }};
+            out = out ++ [_]FieldInfo{.{
+                .name = f.name,
+                .kind = kindOf(T, f.name, f.type),
+                .choices = choicesOf(f.type),
+            }};
         }
         return out;
     }
@@ -252,11 +269,24 @@ fn kindOf(comptime T: type, comptime field_name: []const u8, comptime F: type) F
     if (F == []const u8) return .string;
     return switch (@typeInfo(F)) {
         .bool => .bool,
+        .@"enum" => .enumeration,
         .int => |i| if (i.signedness == .signed) .int else .uint,
         .float => .float,
         else => @compileError(@typeName(T) ++ "." ++ field_name ++ " has type " ++
             @typeName(F) ++ ", which cannot be serialised. Add \"" ++ field_name ++
             "\" to " ++ @typeName(T) ++ ".skip_fields, or give it a supported type."),
+    };
+}
+
+/// The variant names of an enum field, or nothing for any other type.
+fn choicesOf(comptime F: type) []const []const u8 {
+    return switch (@typeInfo(F)) {
+        .@"enum" => |e| comptime blk: {
+            var names: []const []const u8 = &.{};
+            for (e.fields) |f| names = names ++ [_][]const u8{f.name};
+            break :blk names;
+        },
+        else => &.{},
     };
 }
 
@@ -421,6 +451,13 @@ fn writeField(comptime F: type, dst: *F, v: Value) FieldError!void {
             .bool => |b| b,
             else => return error.TypeMismatch,
         },
+        // An unknown name is a mismatch rather than a silent fallback to the
+        // first variant: a scene naming a choice this build does not have is
+        // something the loader should report, not quietly reinterpret.
+        .@"enum" => dst.* = switch (v) {
+            .string => |name| std.meta.stringToEnum(F, name) orelse return error.TypeMismatch,
+            else => return error.TypeMismatch,
+        },
         .float => dst.* = @floatCast(try numeric(v)),
         .int => {
             const raw = switch (v) {
@@ -444,6 +481,7 @@ fn readField(comptime F: type, src: F) FieldError!Value {
 
     return switch (@typeInfo(F)) {
         .bool => .{ .bool = src },
+        .@"enum" => .{ .string = @tagName(src) },
         .float => .{ .float = @floatCast(src) },
         .int => .{ .int = @intCast(src) },
         else => comptime unreachable,
@@ -463,8 +501,11 @@ const Body = struct {
     pub const component_name = "rigidbody";
     pub const skip_fields = .{"cached_mass"};
 
+    pub const Mode = enum { static, dynamic };
+
     mass: f32 = 1,
     layers: u8 = 1,
+    mode: Mode = .dynamic,
     cached_mass: f64 = 0,
 };
 
@@ -506,7 +547,7 @@ test "component_name overrides the default" {
 
 test "skip_fields keeps derived state out of the field table" {
     const body = test_registry.component("rigidbody").?;
-    try testing.expectEqual(@as(usize, 2), body.fields.len);
+    try testing.expectEqual(@as(usize, 3), body.fields.len);
     try testing.expect(body.field("mass") != null);
     try testing.expect(body.field("cached_mass") == null);
 
@@ -686,4 +727,56 @@ test "node types name their bundles" {
     try testing.expectEqualStrings("sprite", test_registry.nodeType("Sprite2D").?.components[0]);
     try testing.expectEqual(@as(usize, 2), test_registry.nodeType("Prop").?.components.len);
     try testing.expect(test_registry.nodeType("Missing") == null);
+}
+
+test "an enum field round-trips through its variant name" {
+    var world: World = .init(testing.allocator);
+    defer world.deinit();
+    const e = try world.create();
+
+    const body = test_registry.component("rigidbody").?;
+    try body.addDefault(&world, e);
+    const mode = body.fieldIndex("mode").?;
+
+    try testing.expectEqual(FieldKind.enumeration, body.fields[mode].kind);
+    try testing.expectEqualStrings("dynamic", (try body.getField(&world, e, mode)).string);
+
+    try body.setField(&world, e, mode, .{ .string = "static" });
+    try testing.expectEqual(Body.Mode.static, world.get(Body, e).?.mode);
+    try testing.expectEqualStrings("static", (try body.getField(&world, e, mode)).string);
+}
+
+test "an enum field advertises its choices" {
+    // The inspector builds a dropdown from these, so an empty list would mean
+    // a field nobody can edit.
+    const body = test_registry.component("rigidbody").?;
+    const choices = body.field("mode").?.choices;
+    try testing.expectEqual(@as(usize, 2), choices.len);
+    try testing.expectEqualStrings("static", choices[0]);
+    try testing.expectEqualStrings("dynamic", choices[1]);
+
+    // And nothing else claims to have any.
+    try testing.expectEqual(@as(usize, 0), body.field("mass").?.choices.len);
+}
+
+test "a name no variant answers to is rejected" {
+    var world: World = .init(testing.allocator);
+    defer world.deinit();
+    const e = try world.create();
+
+    const body = test_registry.component("rigidbody").?;
+    try body.addDefault(&world, e);
+    const mode = body.fieldIndex("mode").?;
+
+    // A scene from a newer build naming a variant this one lacks. Reporting it
+    // beats defaulting to the first variant and quietly changing behaviour.
+    try testing.expectError(
+        error.TypeMismatch,
+        body.setField(&world, e, mode, .{ .string = "kinematic" }),
+    );
+    try testing.expectError(
+        error.TypeMismatch,
+        body.setField(&world, e, mode, .{ .int = 1 }),
+    );
+    try testing.expectEqual(Body.Mode.dynamic, world.get(Body, e).?.mode);
 }

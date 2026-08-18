@@ -225,17 +225,28 @@ pub fn main(init: std.process.Init) !void {
         };
     }
 
-    const stage: strata.app.Stage = .{
+    // The runtime always simulates; a scene with no bodies simply has nothing
+    // to step. The editor is the one that deliberately does not.
+    var physics: strata.physics.Server2D = .init(.{});
+    defer physics.deinit();
+    var clock: strata.app.Clock = .{};
+
+    var stage: strata.app.Stage = .{
         .world = &world,
         .tree = &tree,
         .commands = &commands,
         .gpa = gpa,
+        .physics = &physics,
+        .clock = &clock,
     };
 
     if (options.headless) {
         var frame: u32 = 0;
         while (options.frames == 0 or frame < options.frames) : (frame += 1) {
-            scripts.step(1.0 / 60.0);
+            // A fixed interval rather than a measured one: headless runs are
+            // for determinism, and there is no display to keep up with.
+            stage.dt = 1.0 / 60.0;
+            scripts.step(stage.dt);
             try strata.app.step(stage);
         }
         try stdout.print("strata_runtime: {d} headless frames, {d} nodes, {s}, scripting: {s}\n", .{
@@ -293,6 +304,7 @@ pub fn main(init: std.process.Init) !void {
         // are a system, so they run before the flush and before transforms are
         // recomputed — a script that moves a node this frame is drawn there
         // this frame.
+        stage.dt = input.dt;
         scripts.step(input.dt);
         try strata.app.step(stage);
 
