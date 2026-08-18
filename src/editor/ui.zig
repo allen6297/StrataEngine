@@ -39,6 +39,119 @@ const Vec2 = strata.math.Vec2;
 
 const indent_per_level = 14;
 
+/// Fonts and their atlases, for drawing Label nodes in the viewport.
+///
+/// The editor has dvui's own fonts for its UI, but a Label in the scene has
+/// to be drawn the way the game will draw it — through the engine's atlas —
+/// or the editor would be showing something the runtime does not.
+const FontCache = struct {
+    const Entry = struct {
+        size: u16,
+        atlas: strata.text.Atlas,
+        /// The atlas as RGBA. dvui caches textures by pointer, so this is
+        /// rebuilt only when the glyph count changes.
+        pixels: []u8 = &.{},
+        glyphs: usize = 0,
+        image: strata.assets.image.Image = .{ .width = 0, .height = 0, .pixels = &.{} },
+    };
+
+    gpa: Allocator,
+    io: std.Io,
+    font: ?strata.text.Font = null,
+    bytes: ?[]u8 = null,
+    loaded: bool = false,
+    entries: std.ArrayList(Entry) = .empty,
+    next_id: u64 = 0xffff_ffff_8000_0000,
+
+    fn deinit(self: *FontCache) void {
+        for (self.entries.items) |*entry| {
+            entry.atlas.deinit();
+            if (entry.pixels.len > 0) self.gpa.free(entry.pixels);
+        }
+        self.entries.deinit(self.gpa);
+        if (self.font) |*f| f.close();
+        if (self.bytes) |b| self.gpa.free(b);
+    }
+
+    fn ensureFont(self: *FontCache) ?*strata.text.Font {
+        if (self.font) |*f| return f;
+        if (self.loaded) return null;
+        self.loaded = true;
+
+        const candidates = [_][]const u8{
+            "art/font.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        };
+        for (candidates) |path| {
+            const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.gpa, .limited(32 << 20)) catch continue;
+            const font = strata.text.Font.open(bytes) catch {
+                self.gpa.free(bytes);
+                continue;
+            };
+            self.bytes = bytes;
+            self.font = font;
+            return &self.font.?;
+        }
+        return null;
+    }
+
+    fn provider(self: *FontCache) render.Fonts {
+        return .{ .ctx = self, .atlas = lookup };
+    }
+
+    fn lookup(ctx: ?*anyopaque, size: f32) ?*strata.text.Atlas {
+        const self: *FontCache = @ptrCast(@alignCast(ctx.?));
+        const font = self.ensureFont() orelse return null;
+
+        const rounded: u16 = @intFromFloat(std.math.clamp(@round(size), 4, 256));
+        for (self.entries.items) |*entry| {
+            if (entry.size == rounded) return &entry.atlas;
+        }
+
+        const side: u16 = @max(256, rounded * 16);
+        const atlas = strata.text.Atlas.init(
+            self.gpa,
+            font,
+            @floatFromInt(rounded),
+            @enumFromInt(self.next_id),
+            side,
+        ) catch return null;
+
+        self.entries.append(self.gpa, .{ .size = rounded, .atlas = atlas }) catch {
+            var owned = atlas;
+            owned.deinit();
+            return null;
+        };
+        self.next_id += 1;
+        return &self.entries.items[self.entries.items.len - 1].atlas;
+    }
+
+    /// The pixels behind an atlas texture id, rebuilt when new glyphs have
+    /// appeared since the last frame.
+    fn image(self: *FontCache, id: strata.assets.AssetId) ?*const strata.assets.image.Image {
+        for (self.entries.items) |*entry| {
+            if (entry.atlas.texture != id) continue;
+
+            const count = entry.atlas.glyphs.count();
+            if (count != entry.glyphs or entry.pixels.len == 0) {
+                const pixels = entry.atlas.rgba(self.gpa) catch return null;
+                if (entry.pixels.len > 0) self.gpa.free(entry.pixels);
+                entry.pixels = pixels;
+                entry.glyphs = count;
+                entry.image = .{
+                    .width = entry.atlas.width,
+                    .height = entry.atlas.height,
+                    .pixels = pixels,
+                };
+            }
+            return &entry.image;
+        }
+        return null;
+    }
+};
+
 /// Which directions a viewport move is allowed in.
 ///
 /// `z` only ever applies in the 3D viewport; a 2D scene has no third axis to
@@ -166,6 +279,10 @@ pub const Editor = struct {
     /// Resolves `instance="..."` when loading and, on save, re-reads each
     /// instanced scene so only overrides are written.
     scene_sources: strata.scene.instance.DirSources,
+    /// Fonts for drawing Label nodes. Same shape as the runtime's, but it
+    /// keeps the RGBA around too, because dvui takes pixels rather than a
+    /// texture id.
+    fonts: FontCache,
     /// Assets found under the project's art directory. Scanned once at
     /// startup, which is also what mints ids for anything not yet imported.
     library: assets.Library,
@@ -221,6 +338,7 @@ pub const Editor = struct {
             .tree = tree,
             .doc = doc,
             .layout = layout,
+            .fonts = .{ .gpa = gpa, .io = io },
             .scene_sources = .{ .io = io, .dir = .cwd() },
             .library = .init(gpa),
             .scratch = .init(gpa),
@@ -239,6 +357,7 @@ pub const Editor = struct {
         while (it.next()) |img| img.deinit();
         self.images.deinit(self.gpa);
         self.broken.deinit(self.gpa);
+        self.fonts.deinit();
         self.library.deinit();
         self.log_arena.deinit();
         self.scratch.deinit();
@@ -847,10 +966,10 @@ fn viewportPanel(ed: *Editor) Allocator.Error!void {
 
     drawGrid(ed, rect, viewport, scale);
 
-    try ed.draw_list.buildWith(ed.gpa, ed.world, ed.camera, viewport, .{
+    try ed.draw_list.buildAll(ed.gpa, ed.world, ed.camera, viewport, .{
         .ctx = ed,
         .lookup = textureSize,
-    });
+    }, ed.fonts.provider());
     for (ed.draw_list.quads.items) |quad| {
         const color: dvui.Color = .{
             .r = channel(quad.color.r),
@@ -859,6 +978,12 @@ fn viewportPanel(ed: *Editor) Allocator.Error!void {
             .a = channel(quad.color.a),
         };
         if (quad.texture != .none) {
+            // A glyph atlas first: it is generated rather than imported, so it
+            // is not in the asset library and `image` would never find it.
+            if (ed.fonts.image(quad.texture)) |img| {
+                texturedQuad(quad.corners, rect, scale, color, img, quad.uv);
+                continue;
+            }
             if (ed.image(quad.texture)) |img| {
                 texturedQuad(quad.corners, rect, scale, color, img, quad.uv);
                 continue;

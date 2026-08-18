@@ -542,6 +542,46 @@ level and worse for everything else an editor does, and it needs movement
 keys that would collide with the ones a game is being built around. Zoom
 is multiplicative so a step feels the same close up and far away.
 
+## | Text
+
+A glyph is a small picture, so drawing text is drawing textured quads.
+There is no text pass; labels go through the ordinary draw list, last, so
+they land on top of the scene.
+
+What text needed that sprites did not was a UV rect on `Quad`. Every glyph
+lives in one atlas texture, which means one bind and one batch for a page
+of text instead of a bind per character — and the same rect is what a
+sprite sheet wants, so that gap closed too.
+
+Glyphs rasterise on first use and cache. Pre-baking an ASCII range would
+make a game that shows one line pay for ninety-five glyphs, and would not
+help a game that shows Japanese at all. The atlas packs with a shelf
+allocator: fill a row, start a new one. Wasteful next to a real packer,
+and fine for glyphs, which are all about the same height. Running out of
+room is an error rather than glyphs quietly landing on top of each other.
+
+Size is fixed per atlas. Scaling a rasterised glyph is how text goes
+blurry, so a second size is a second atlas, which is cheap.
+
+Coverage is stored one byte per pixel and expanded to white-with-alpha on
+upload. A glyph then takes the colour of the quad it is drawn on, and the
+stored image is a quarter the size of the RGBA the GPU wants.
+
+Malformed UTF-8 becomes U+FFFD rather than an error, and a codepoint the
+font lacks becomes its `.notdef` box. Text arrives from scene files and
+scripts; neither should be able to fail a frame.
+
+`Label` either sits in the world and scrolls with the camera, or anchors
+to a screen corner and does not. That is the whole point of an anchor:
+pinning a score by moving the node every frame is what it avoids. Text
+does not rotate or scale with its transform — text that follows a
+transform is a different and much harder feature, and engines that offer
+both keep them apart.
+
+The editor draws labels through the same atlas the runtime uses, rather
+than through dvui's own fonts, so what the editor shows is what the game
+will draw.
+
 ## | Assets
 
 Scanning the project directory mints an ID for anything with a recognised
