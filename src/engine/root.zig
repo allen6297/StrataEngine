@@ -11,6 +11,7 @@ pub const assets = @import("assets.zig");
 pub const physics = @import("physics.zig");
 pub const input = @import("input.zig");
 pub const character = @import("character.zig");
+pub const audio = @import("audio.zig");
 pub const render = @import("render.zig");
 pub const scripting = @import("scripting.zig");
 pub const pack = @import("pack.zig");

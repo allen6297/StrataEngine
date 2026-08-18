@@ -153,6 +153,9 @@ pub const Registry = struct {
 
 fn buildComponents(comptime types: anytype) []const ComponentInfo {
     comptime {
+        // Grows with the product of registered components; the default quota
+        // is a runaway-loop guard, not a budget.
+        @setEvalBranchQuota(50_000);
         var out: []const ComponentInfo = &.{};
         for (types) |T| out = out ++ [_]ComponentInfo{infoFor(T)};
 

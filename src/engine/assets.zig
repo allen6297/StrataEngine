@@ -37,6 +37,7 @@ pub const AssetId = enum(u64) {
 
 pub const Kind = enum {
     texture,
+    audio,
     /// A file with a sidecar whose kind this build does not know. Kept rather
     /// than dropped, so an older engine does not silently lose a newer
     /// project's assets.
@@ -115,11 +116,15 @@ pub fn kindForPath(path: []const u8) ?Kind {
     inline for (.{ ".png", ".jpg", ".jpeg" }) |texture_ext| {
         if (std.ascii.eqlIgnoreCase(ext, texture_ext)) return .texture;
     }
+    inline for (.{".wav"}) |audio_ext| {
+        if (std.ascii.eqlIgnoreCase(ext, audio_ext)) return .audio;
+    }
     return null;
 }
 
 fn parseKind(text: []const u8) Kind {
     if (std.mem.eql(u8, text, "texture")) return .texture;
+    if (std.mem.eql(u8, text, "audio")) return .audio;
     return .unknown;
 }
 

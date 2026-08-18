@@ -61,6 +61,63 @@ fn nameOf(world: *strata.World, e: strata.Entity) []const u8 {
     return if (world.get(strata.scene.Name, e)) |n| n.text else "(unnamed)";
 }
 
+fn playingCount(mixer: *const strata.audio.Mixer) usize {
+    var n: usize = 0;
+    for (mixer.voices.items, 0..) |_, i| {
+        if (mixer.isPlaying(@intCast(i + 1))) n += 1;
+    }
+    return n;
+}
+
+/// Reads any sound a player references that the mixer has not seen.
+///
+/// Same shape as the texture loader and for the same reason: driven by what
+/// the scene actually uses, so an unused asset costs nothing.
+fn loadPendingSounds(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    mixer: *strata.audio.Mixer,
+    world: *strata.World,
+    library: *strata.assets.Library,
+    mounted: ?*strata.pack.Pack,
+) void {
+    const pool = world.pool(strata.audio.AudioStreamPlayer) orelse return;
+
+    for (pool.values()) |player| {
+        if (player.stream == .none) continue;
+        if (mixer.sounds.contains(player.stream) or mixer.failed.contains(player.stream)) continue;
+
+        const bytes = assetBytes(gpa, io, player.stream, library, mounted) orelse {
+            mixer.failed.put(gpa, player.stream, {}) catch {};
+            continue;
+        };
+
+        mixer.load(player.stream, bytes) catch |err| {
+            mixer.failed.put(gpa, player.stream, {}) catch {};
+            std.log.err("sound {f}: {s}", .{ player.stream, @errorName(err) });
+        };
+    }
+}
+
+/// The bytes behind an asset id, from the pack when packed and from the
+/// project directory when loose.
+fn assetBytes(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    id: strata.assets.AssetId,
+    library: *strata.assets.Library,
+    mounted: ?*strata.pack.Pack,
+) ?[]const u8 {
+    if (mounted) |p| {
+        var hex: [17]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&hex);
+        id.format(&w) catch return null;
+        return p.get(w.buffered());
+    }
+    const asset = library.find(id) orelse return null;
+    return std.Io.Dir.cwd().readFileAlloc(io, asset.path, gpa, .limited(64 << 20)) catch null;
+}
+
 /// Uploads any texture a sprite references that the renderer has not seen.
 ///
 /// Driven by what the scene actually uses rather than by the whole library, so
@@ -333,6 +390,13 @@ pub fn main(init: std.process.Init) !void {
     var physics: strata.physics.Server2D = .init(.{});
     defer physics.deinit();
     physics.collectContacts(gpa);
+
+    // A run with no device gets a mixer that accepts everything and plays
+    // nothing, so the code path is the same headless or not. The device is
+    // opened after the window, because closing the window calls SDL_Quit and
+    // that frees every audio stream underneath us.
+    var mixer: strata.audio.Mixer = .init(gpa);
+    defer mixer.deinit();
     var clock: strata.app.Clock = .{};
 
     // Named actions, so a scene responds to "jump" rather than to a keycode.
@@ -363,6 +427,8 @@ pub fn main(init: std.process.Init) !void {
             scripted.frame = frame;
             actions.poll();
             strata.character.step(&world, &physics, &actions, stage.dt);
+            loadPendingSounds(gpa, init.io, &mixer, &world, &library, if (mounted) |*p| p else null);
+            strata.audio.step(&world, &mixer);
             scripts.step(stage.dt);
             try strata.app.step(stage);
             if (options.log_contacts) try reportContacts(stdout, &world, &physics, frame);
@@ -372,6 +438,12 @@ pub fn main(init: std.process.Init) !void {
             world.count(strata.Node),
             if (mounted != null) "packed" else "loose",
             strata.scripting.describe(),
+        });
+        try stdout.print("  audio: device {s}, {d} sound(s) loaded, {d} voice(s), {d} playing\n", .{
+            if (mixer.isOpen()) "open" else "silent",
+            mixer.sounds.count(),
+            mixer.voices.items.len,
+            playingCount(&mixer),
         });
         try stdout.flush();
         return;
@@ -386,6 +458,10 @@ pub fn main(init: std.process.Init) !void {
         return err;
     };
     defer window.close();
+
+    // After the window, so this teardown runs before SDL_Quit does.
+    mixer.open();
+    defer mixer.silence();
 
     var renderer: strata.render.gpu.Renderer = strata.render.gpu.Renderer.init(gpa, &window) catch |err| {
         std.log.err("could not start the renderer: {s} ({s})", .{
@@ -411,6 +487,9 @@ pub fn main(init: std.process.Init) !void {
         world.count(strata.Node),
         strata.scripting.describe(),
     });
+    try stdout.print("strata_runtime: audio device {s}\n", .{
+        if (mixer.isOpen()) "open" else "silent",
+    });
     try stdout.flush();
 
     var frame: u32 = 0;
@@ -426,6 +505,8 @@ pub fn main(init: std.process.Init) !void {
         scripted.frame = frame;
         actions.poll();
         strata.character.step(&world, &physics, &actions, input.dt);
+        loadPendingSounds(gpa, init.io, &mixer, &world, &library, if (mounted) |*p| p else null);
+        strata.audio.step(&world, &mixer);
         scripts.step(input.dt);
         try strata.app.step(stage);
         if (options.log_contacts) try reportContacts(stdout, &world, &physics, frame);
@@ -456,5 +537,10 @@ pub fn main(init: std.process.Init) !void {
     _ = &camera;
 
     try stdout.print("strata_runtime: ran {d} frames\n", .{frame + 1});
+    try stdout.print("strata_runtime: audio {d} sound(s), {d} voice(s), {d} still playing\n", .{
+        mixer.sounds.count(),
+        mixer.voices.items.len,
+        playingCount(&mixer),
+    });
     try stdout.flush();
 }

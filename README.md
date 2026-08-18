@@ -588,6 +588,40 @@ awful to play. Coyote time is in from the start because without it a jump
 pressed a frame after leaving a ledge is silently dropped, and the
 controls read as broken rather than strict.
 
+## | Audio
+
+SDL 3 does the mixing: several `SDL_AudioStream`s bound to one device are
+summed by its audio thread. A voice is a stream, playing a sound is
+putting bytes into one, and there is no mixer here to get wrong.
+
+WAV only, decoded by SDL's own `SDL_LoadWAV_IO`. Deliberately narrow: it
+is already in the library the engine links, and a compressed format means
+a vendored decoder plus streaming plus a background thread — worth doing
+when there is music to justify it, not before. Sounds are converted to one
+fixed format at load rather than per frame, because a stream can only bind
+to the device if its source format is known.
+
+Sounds are addressed by `AssetId` like textures, so the same import
+pipeline and pack layout cover both.
+
+A machine with no audio device gets a mixer that accepts everything and
+plays nothing. Refusing to start because there is no sound card would be
+the wrong call, and it has a second benefit: an unbound stream still holds
+the data put into it, so playback is observable in a test with no device
+at all. Draining a stream by hand is what makes "did it finish" checkable
+without waiting in real time.
+
+Tearing down is split from freeing. `SDL_Quit` — which closing the window
+calls — frees every audio stream, so anything holding one has to let go
+first; `silence()` does that and `deinit()` releases the allocations. The
+first version crashed on exit for exactly this reason.
+
+`autoplay` means "start when this node appears", not "play whenever it is
+not playing". The distinction is load-bearing: without it a finished sound
+restarts on the next frame, `looping` becomes indistinguishable from
+`autoplay`, and the queue never drains. That bug shipped past the first
+round of tests because none of them let a sound end.
+
 ## | Pack file
 
 One blob holding named entries — scenes and assets now, compiled bytecode
