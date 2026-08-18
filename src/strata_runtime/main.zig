@@ -159,7 +159,12 @@ pub fn main(init: std.process.Init) !void {
     // Scripts come from the pack when there is one, and from disk otherwise,
     // so a dev run and a shipped game behave the same way.
     var script_sources: ScriptSources = .{ .pack = if (mounted) |*p| p else null, .io = init.io, .gpa = gpa };
-    var scripts: strata.script.System = .init(gpa, &world, .{ .sources = script_sources.sources() });
+    var scripts: strata.script.System = .init(gpa, &world, .{
+        .sources = script_sources.sources(),
+        // Structural changes from scripts land here and apply at the frame
+        // boundary, like every other structural change.
+        .commands = &commands,
+    });
     defer scripts.deinit();
 
     const stage: strata.app.Stage = .{
@@ -175,10 +180,11 @@ pub fn main(init: std.process.Init) !void {
             scripts.step(1.0 / 60.0);
             try strata.app.step(stage);
         }
-        try stdout.print("strata_runtime: {d} headless frames, {d} nodes, {s}\n", .{
+        try stdout.print("strata_runtime: {d} headless frames, {d} nodes, {s}, scripting: {s}\n", .{
             frame,
             world.count(strata.Node),
             if (mounted != null) "packed" else "loose",
+            strata.scripting.describe(),
         });
         try stdout.flush();
         return;

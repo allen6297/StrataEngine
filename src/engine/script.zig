@@ -23,12 +23,16 @@ const Allocator = std.mem.Allocator;
 
 const ecs = @import("ecs.zig");
 const math = @import("math.zig");
+const platform = @import("platform.zig");
+const render = @import("render.zig");
 const scene = @import("scene.zig");
 const scripting = @import("scripting.zig");
 
 const Entity = ecs.Entity;
 const World = ecs.World;
 const Transform2D = scene.Transform2D;
+const ColorRect = render.ColorRect;
+const Name = scene.path.Name;
 
 /// Names the script to run. `instance` is runtime state, so it never reaches a
 /// scene file.
@@ -55,13 +59,21 @@ pub const Sources = struct {
 /// so the system reports rather than logs. Defaults to `std.log` for the
 /// runtime, which has nowhere better to put it.
 pub const Reporter = struct {
+    /// What a script said, versus what went wrong with it. A `print` is not a
+    /// failure and must not read like one.
+    pub const Level = enum { output, err };
+
     ctx: ?*anyopaque = null,
-    report: *const fn (ctx: ?*anyopaque, message: []const u8) void,
+    report: *const fn (ctx: ?*anyopaque, level: Level, message: []const u8) void,
 };
 
 pub const Options = struct {
     sources: Sources,
     reporter: ?Reporter = null,
+    /// Where `destroy_self` queues its work. Structural changes cannot happen
+    /// while the system is walking the script pool, so without one that host
+    /// function is unavailable rather than unsafe.
+    commands: ?*scene.CommandBuffer = null,
 };
 
 pub const System = if (scripting.available) LiveSystem else StubSystem;
@@ -96,6 +108,7 @@ const LiveSystem = struct {
     world: *World,
     sources: Sources,
     reporter: ?Reporter,
+    commands: ?*scene.CommandBuffer,
     instances: std.ArrayList(*Instance) = .empty,
     /// Scripts that failed to load or ran into a fault and were switched off.
     failed: usize = 0,
@@ -107,6 +120,15 @@ const LiveSystem = struct {
         entity: Entity,
         system: *LiveSystem,
     };
+
+    /// Routes a script's `print` to the same place its errors go.
+    fn printLine(ctx: ?*anyopaque, text: []const u8) void {
+        const context: *Context = @ptrCast(@alignCast(ctx orelse return));
+        // RoseGold hands over a whole line including its newline; the reporter
+        // deals in messages, so trim it.
+        const trimmed = std.mem.trimEnd(u8, text, "\n");
+        context.system.say(.output, "{s}", .{trimmed});
+    }
 
     const Instance = struct {
         session: *rg.Session,
@@ -123,16 +145,31 @@ const LiveSystem = struct {
             .world = world,
             .sources = options.sources,
             .reporter = options.reporter,
+            .commands = options.commands,
         };
     }
 
     /// Formats into a stack buffer: a report must never be the thing that
     /// fails, and a truncated message beats no message.
-    fn report(self: *LiveSystem, comptime fmt: []const u8, args: anytype) void {
+    fn say(
+        self: *LiveSystem,
+        level: Reporter.Level,
+        comptime fmt: []const u8,
+        args: anytype,
+    ) void {
         var buffer: [512]u8 = undefined;
         const text = std.fmt.bufPrint(&buffer, fmt, args) catch
-            "script error (message too long to format)";
-        if (self.reporter) |r| r.report(r.ctx, text) else std.log.err("{s}", .{text});
+            "script message too long to format";
+        if (self.reporter) |r| {
+            r.report(r.ctx, level, text);
+        } else switch (level) {
+            .output => std.log.info("{s}", .{text}),
+            .err => std.log.err("{s}", .{text}),
+        }
+    }
+
+    fn report(self: *LiveSystem, comptime fmt: []const u8, args: anytype) void {
+        self.say(.err, fmt, args);
     }
 
     pub fn deinit(self: *LiveSystem) void {
@@ -157,6 +194,7 @@ const LiveSystem = struct {
     /// the same error sixty times a second is noise, and a half-broken script
     /// mutating the world is worse than one that stopped.
     pub fn step(self: *LiveSystem, delta: f32) void {
+        self.pruneDead();
         const pool = self.world.pool(Script) orelse return;
 
         for (pool.entities(), pool.values()) |entity, *script| {
@@ -181,6 +219,20 @@ const LiveSystem = struct {
                 }
                 continue;
             };
+        }
+    }
+
+    /// Drops instances whose entity is gone — destroyed by a script, by the
+    /// editor, or by anything else. Without this a Session outlives its node
+    /// and its host functions start failing against a dead handle.
+    fn pruneDead(self: *LiveSystem) void {
+        var i = self.instances.items.len;
+        while (i > 0) {
+            i -= 1;
+            const instance = self.instances.items[i];
+            if (self.world.isAlive(instance.context.entity)) continue;
+            self.destroy(instance);
+            _ = self.instances.swapRemove(i);
         }
     }
 
@@ -212,6 +264,9 @@ const LiveSystem = struct {
         instance.session = rg.Session.init(self.gpa, &instance.context) catch return null;
         var session_ok = false;
         defer if (!session_ok) instance.session.deinit();
+
+        // Script output belongs wherever script errors go, not on stdout.
+        instance.session.setPrint(printLine, &instance.context);
 
         // Registration has to precede load: natives are injected as the module
         // loads, so anything added afterwards would be invisible to it.
@@ -249,11 +304,33 @@ const LiveSystem = struct {
     const Host = struct { name: []const u8, func: rg.HostFn };
 
     const host_functions = [_]Host{
+        // Transform, on the script's own node.
         .{ .name = "get_x", .func = getX },
         .{ .name = "get_y", .func = getY },
         .{ .name = "set_pos", .func = setPos },
+        .{ .name = "translate", .func = translate },
         .{ .name = "get_rotation", .func = getRotation },
         .{ .name = "set_rotation", .func = setRotation },
+        .{ .name = "rotate", .func = rotate },
+        .{ .name = "get_scale_x", .func = getScaleX },
+        .{ .name = "get_scale_y", .func = getScaleY },
+        .{ .name = "set_scale", .func = setScale },
+        // Where the node ended up after the hierarchy was applied. Read-only:
+        // the world transform is derived, so writing it would be overwritten by
+        // the next propagation.
+        .{ .name = "get_world_x", .func = getWorldX },
+        .{ .name = "get_world_y", .func = getWorldY },
+        // Identity.
+        .{ .name = "get_name", .func = getName },
+        // Appearance, when the node has a ColorRect.
+        .{ .name = "get_size_x", .func = getSizeX },
+        .{ .name = "get_size_y", .func = getSizeY },
+        .{ .name = "set_size", .func = setSize },
+        .{ .name = "set_color", .func = setColor },
+        // Input.
+        .{ .name = "is_key_down", .func = isKeyDown },
+        // Lifetime.
+        .{ .name = "destroy_self", .func = destroySelf },
     };
 
     fn transformOf(ctx: ?*anyopaque) ?*Transform2D {
@@ -305,6 +382,136 @@ const LiveSystem = struct {
         t.rotation = @floatCast(r);
         return rg.nilValue();
     }
+
+    fn translate(ctx: ?*anyopaque, args: []const rg.Value) rg.HostError!rg.Value {
+        if (args.len != 2) return error.HostFailure;
+        const t = transformOf(ctx) orelse return error.HostFailure;
+        const dx = asNumber(args[0]) orelse return error.HostFailure;
+        const dy = asNumber(args[1]) orelse return error.HostFailure;
+        t.position.x += @floatCast(dx);
+        t.position.y += @floatCast(dy);
+        return rg.nilValue();
+    }
+
+    fn rotate(ctx: ?*anyopaque, args: []const rg.Value) rg.HostError!rg.Value {
+        if (args.len != 1) return error.HostFailure;
+        const t = transformOf(ctx) orelse return error.HostFailure;
+        const d = asNumber(args[0]) orelse return error.HostFailure;
+        t.rotation += @floatCast(d);
+        return rg.nilValue();
+    }
+
+    fn getScaleX(ctx: ?*anyopaque, args: []const rg.Value) rg.HostError!rg.Value {
+        _ = args;
+        const t = transformOf(ctx) orelse return error.HostFailure;
+        return rg.floatValue(t.scale.x);
+    }
+
+    fn getScaleY(ctx: ?*anyopaque, args: []const rg.Value) rg.HostError!rg.Value {
+        _ = args;
+        const t = transformOf(ctx) orelse return error.HostFailure;
+        return rg.floatValue(t.scale.y);
+    }
+
+    fn setScale(ctx: ?*anyopaque, args: []const rg.Value) rg.HostError!rg.Value {
+        if (args.len != 2) return error.HostFailure;
+        const t = transformOf(ctx) orelse return error.HostFailure;
+        const x = asNumber(args[0]) orelse return error.HostFailure;
+        const y = asNumber(args[1]) orelse return error.HostFailure;
+        t.scale = .{ .x = @floatCast(x), .y = @floatCast(y) };
+        return rg.nilValue();
+    }
+
+    fn getWorldX(ctx: ?*anyopaque, args: []const rg.Value) rg.HostError!rg.Value {
+        _ = args;
+        const t = transformOf(ctx) orelse return error.HostFailure;
+        return rg.floatValue(t.world.origin.x);
+    }
+
+    fn getWorldY(ctx: ?*anyopaque, args: []const rg.Value) rg.HostError!rg.Value {
+        _ = args;
+        const t = transformOf(ctx) orelse return error.HostFailure;
+        return rg.floatValue(t.world.origin.y);
+    }
+
+    fn getName(ctx: ?*anyopaque, args: []const rg.Value) rg.HostError!rg.Value {
+        _ = args;
+        const context: *Context = @ptrCast(@alignCast(ctx orelse return error.HostFailure));
+        const name = context.world.get(Name, context.entity) orelse return error.HostFailure;
+        // Borrowed: the scene arena owns it and outlives the Session.
+        return rg.strValue(name.text);
+    }
+
+    fn rectOf(ctx: ?*anyopaque) ?*ColorRect {
+        const context: *Context = @ptrCast(@alignCast(ctx orelse return null));
+        return context.world.get(ColorRect, context.entity);
+    }
+
+    fn getSizeX(ctx: ?*anyopaque, args: []const rg.Value) rg.HostError!rg.Value {
+        _ = args;
+        const r = rectOf(ctx) orelse return error.HostFailure;
+        return rg.floatValue(r.size.x);
+    }
+
+    fn getSizeY(ctx: ?*anyopaque, args: []const rg.Value) rg.HostError!rg.Value {
+        _ = args;
+        const r = rectOf(ctx) orelse return error.HostFailure;
+        return rg.floatValue(r.size.y);
+    }
+
+    fn setSize(ctx: ?*anyopaque, args: []const rg.Value) rg.HostError!rg.Value {
+        if (args.len != 2) return error.HostFailure;
+        const r = rectOf(ctx) orelse return error.HostFailure;
+        const w = asNumber(args[0]) orelse return error.HostFailure;
+        const h = asNumber(args[1]) orelse return error.HostFailure;
+        r.size = .{ .x = @floatCast(w), .y = @floatCast(h) };
+        return rg.nilValue();
+    }
+
+    /// `set_color(r, g, b)` or `set_color(r, g, b, a)`, each 0..1.
+    fn setColor(ctx: ?*anyopaque, args: []const rg.Value) rg.HostError!rg.Value {
+        if (args.len != 3 and args.len != 4) return error.HostFailure;
+        const rect = rectOf(ctx) orelse return error.HostFailure;
+
+        var channels: [4]f32 = .{ 0, 0, 0, 1 };
+        for (args, 0..) |arg, i| {
+            channels[i] = @floatCast(asNumber(arg) orelse return error.HostFailure);
+        }
+        rect.color = .{ .r = channels[0], .g = channels[1], .b = channels[2], .a = channels[3] };
+        return rg.nilValue();
+    }
+
+    /// `is_key_down("Left")`, using SDL's key names.
+    ///
+    /// Held state rather than this frame's presses, which is what a script
+    /// asking "am I moving" wants.
+    fn isKeyDown(ctx: ?*anyopaque, args: []const rg.Value) rg.HostError!rg.Value {
+        _ = ctx;
+        if (args.len != 1) return error.HostFailure;
+        const name = rg.asStr(args[0]) orelse return error.HostFailure;
+
+        // SDL wants a sentinel-terminated name, and the script's string is not
+        // one. Bounded on the stack: key names are short.
+        var buffer: [32]u8 = undefined;
+        if (name.len >= buffer.len) return rg.boolValue(false);
+        @memcpy(buffer[0..name.len], name);
+        buffer[name.len] = 0;
+
+        return rg.boolValue(platform.isKeyDownNamed(buffer[0..name.len :0]));
+    }
+
+    /// Queues this node's destruction.
+    ///
+    /// Deferred, never immediate: the system is walking the script pool when
+    /// this runs, and destroying an entity swap-pops that pool underneath the
+    /// walk. The command buffer is exactly the mechanism for this.
+    fn destroySelf(ctx: ?*anyopaque, args: []const rg.Value) rg.HostError!rg.Value {
+        _ = args;
+        const context: *Context = @ptrCast(@alignCast(ctx orelse return error.HostFailure));
+        const commands = context.system.commands orelse return error.HostFailure;
+        commands.destroy(context.entity) catch return error.OutOfMemory;
+        return rg.nilValue();
+    }
 };
 
 /// A `Sources` that reads from an in-memory table. Used by the editor and by
@@ -334,6 +541,7 @@ const Hierarchy = scene.Hierarchy;
 /// does not show up as a logged error.
 const Collector = struct {
     count: usize = 0,
+    errors: usize = 0,
     last: [512]u8 = undefined,
     last_len: usize = 0,
 
@@ -341,9 +549,10 @@ const Collector = struct {
         return .{ .ctx = self, .report = take };
     }
 
-    fn take(ctx: ?*anyopaque, text: []const u8) void {
+    fn take(ctx: ?*anyopaque, level: Reporter.Level, text: []const u8) void {
         const self: *Collector = @ptrCast(@alignCast(ctx.?));
         self.count += 1;
+        if (level == .err) self.errors += 1;
         const n = @min(text.len, self.last.len);
         @memcpy(self.last[0..n], text[0..n]);
         self.last_len = n;
@@ -570,6 +779,214 @@ test "an entity with no transform does not take the system down" {
     // rather than dereferencing a component that is not there.
     system.step(0.0);
     try testing.expectEqual(@as(usize, 1), system.failures());
+}
+
+test "the transform surface covers scale, rotation and relative moves" {
+    if (!scripting.available) return error.SkipZigTest;
+    const gpa = testing.allocator;
+
+    var f: Fixture = .init(gpa);
+    defer f.deinit();
+    const e = try f.node("all.rg");
+
+    const map: MapSources = .{ .entries = &.{.{
+        .name = "all.rg",
+        .source =
+        \\func _process(delta: float):
+        \\    translate(5.0, 3.0)
+        \\    rotate(0.5)
+        \\    set_scale(2.0, 4.0)
+        ,
+    }} };
+
+    var collector: Collector = .{};
+    var system: System = .init(gpa, &f.world, .{
+        .sources = map.sources(),
+        .reporter = collector.reporter(),
+    });
+    defer system.deinit();
+
+    system.step(0.0);
+    system.step(0.0);
+    try testing.expectEqual(@as(usize, 0), system.failures());
+
+    const t = f.world.get(Transform2D, e).?;
+    // translate and rotate accumulate; set_scale is absolute.
+    try testing.expectEqual(@as(f32, 10), t.position.x);
+    try testing.expectEqual(@as(f32, 6), t.position.y);
+    try testing.expectApproxEqAbs(@as(f32, 1), t.rotation, 1e-6);
+    try testing.expectEqual(@as(f32, 2), t.scale.x);
+    try testing.expectEqual(@as(f32, 4), t.scale.y);
+}
+
+test "a script reads its own name and edits its own appearance" {
+    if (!scripting.available) return error.SkipZigTest;
+    const gpa = testing.allocator;
+
+    var f: Fixture = .init(gpa);
+    defer f.deinit();
+
+    const e = try f.node("look.rg");
+    _ = try f.world.add(e, Name{ .text = "Crate" });
+    _ = try f.world.add(e, render.ColorRect{ .size = .{ .x = 10, .y = 20 } });
+
+    const map: MapSources = .{ .entries = &.{.{
+        .name = "look.rg",
+        .source =
+        \\var seen: str = ""
+        \\
+        \\func _process(delta: float):
+        \\    seen = get_name()
+        \\    print("name is", seen)
+        \\    set_size(get_size_x() * 2.0, get_size_y())
+        \\    set_color(1.0, 0.0, 0.0, 0.5)
+        ,
+    }} };
+
+    var collector: Collector = .{};
+    var system: System = .init(gpa, &f.world, .{
+        .sources = map.sources(),
+        .reporter = collector.reporter(),
+    });
+    defer system.deinit();
+
+    system.step(0.0);
+    try testing.expectEqual(@as(usize, 0), system.failures());
+
+    const rect = f.world.get(render.ColorRect, e).?;
+    try testing.expectEqual(@as(f32, 20), rect.size.x);
+    try testing.expectEqual(@as(f32, 20), rect.size.y);
+    try testing.expectEqual(@as(f32, 1), rect.color.r);
+    try testing.expectEqual(@as(f32, 0.5), rect.color.a);
+
+    // print goes to the reporter, which is where script errors go too.
+    try testing.expect(collector.count > 0);
+    try testing.expect(std.mem.indexOf(u8, collector.message(), "Crate") != null);
+}
+
+test "destroy_self is deferred to the command buffer" {
+    if (!scripting.available) return error.SkipZigTest;
+    const gpa = testing.allocator;
+
+    var f: Fixture = .init(gpa);
+    defer f.deinit();
+
+    const doomed = try f.node("bye.rg");
+    const survivor = try f.node("");
+
+    var commands: scene.CommandBuffer = .init(gpa);
+    defer commands.deinit();
+
+    const map: MapSources = .{ .entries = &.{.{
+        .name = "bye.rg",
+        .source = "func _process(delta: float):\n    destroy_self()\n",
+    }} };
+
+    var collector: Collector = .{};
+    var system: System = .init(gpa, &f.world, .{
+        .sources = map.sources(),
+        .reporter = collector.reporter(),
+        .commands = &commands,
+    });
+    defer system.deinit();
+
+    system.step(0.0);
+    // Still alive: destroying mid-walk would swap-pop the pool the system is
+    // iterating.
+    try testing.expect(f.world.isAlive(doomed));
+
+    try commands.flush(&f.world, &f.tree);
+    try testing.expect(!f.world.isAlive(doomed));
+    try testing.expect(f.world.isAlive(survivor));
+
+    // And the next step drops the orphaned Session rather than calling into it
+    // with a dead entity.
+    system.step(0.0);
+    try testing.expectEqual(@as(usize, 0), system.failures());
+}
+
+test "destroy_self without a command buffer fails instead of corrupting" {
+    if (!scripting.available) return error.SkipZigTest;
+    const gpa = testing.allocator;
+
+    var f: Fixture = .init(gpa);
+    defer f.deinit();
+    const e = try f.node("bye.rg");
+
+    const map: MapSources = .{ .entries = &.{.{
+        .name = "bye.rg",
+        .source = "func _process(delta: float):\n    destroy_self()\n",
+    }} };
+
+    var collector: Collector = .{};
+    var system: System = .init(gpa, &f.world, .{
+        .sources = map.sources(),
+        .reporter = collector.reporter(),
+    });
+    defer system.deinit();
+
+    system.step(0.0);
+    try testing.expectEqual(@as(usize, 1), system.failures());
+    try testing.expect(f.world.isAlive(e));
+}
+
+test "is_key_down answers without a window rather than crashing" {
+    if (!scripting.available) return error.SkipZigTest;
+    const gpa = testing.allocator;
+
+    var f: Fixture = .init(gpa);
+    defer f.deinit();
+    const e = try f.node("keys.rg");
+
+    const map: MapSources = .{ .entries = &.{.{
+        .name = "keys.rg",
+        .source =
+        \\func _process(delta: float):
+        \\    if is_key_down("Left"):
+        \\        translate(-1.0, 0.0)
+        \\    if is_key_down("NotARealKey"):
+        \\        translate(0.0, 99.0)
+        ,
+    }} };
+
+    var collector: Collector = .{};
+    var system: System = .init(gpa, &f.world, .{
+        .sources = map.sources(),
+        .reporter = collector.reporter(),
+    });
+    defer system.deinit();
+
+    // No SDL video here, so nothing is held and an unknown name is simply
+    // false — neither is an error.
+    system.step(0.0);
+    try testing.expectEqual(@as(usize, 0), system.failures());
+    try testing.expectEqual(@as(f32, 0), f.world.get(Transform2D, e).?.position.y);
+}
+
+test "a host call against a missing component fails the script, not the engine" {
+    if (!scripting.available) return error.SkipZigTest;
+    const gpa = testing.allocator;
+
+    var f: Fixture = .init(gpa);
+    defer f.deinit();
+    // Has a Transform2D but no ColorRect.
+    _ = try f.node("paint.rg");
+
+    const map: MapSources = .{ .entries = &.{.{
+        .name = "paint.rg",
+        .source = "func _process(delta: float):\n    set_color(1.0, 0.0, 0.0)\n",
+    }} };
+
+    var collector: Collector = .{};
+    var system: System = .init(gpa, &f.world, .{
+        .sources = map.sources(),
+        .reporter = collector.reporter(),
+    });
+    defer system.deinit();
+
+    system.step(0.0);
+    try testing.expectEqual(@as(usize, 1), system.failures());
+    try testing.expect(collector.count > 0);
 }
 
 test "a scene with no scripts is free" {

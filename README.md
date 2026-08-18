@@ -387,8 +387,26 @@ the same script need separate ones.
 **A script reaches the engine only through host functions**, and the host
 context is bound to one entity. So a script can move itself and nothing
 else; widening that is a deliberate act of adding a host function rather
-than an accident of exposure. The surface today is
-`get_x`/`get_y`/`set_pos`/`get_rotation`/`set_rotation`.
+than an accident of exposure. The surface today:
+
+| Area | Functions |
+|------|-----------|
+| Transform | `get_x` `get_y` `set_pos` `translate` `get_rotation` `set_rotation` `rotate` `get_scale_x` `get_scale_y` `set_scale` |
+| World transform | `get_world_x` `get_world_y` — read-only, since it is derived and the next propagation would overwrite a write |
+| Identity | `get_name` |
+| Appearance | `get_size_x` `get_size_y` `set_size` `set_color` |
+| Input | `is_key_down("Left")`, by SDL key name. Held state, not this frame's presses |
+| Lifetime | `destroy_self` |
+
+`destroy_self` queues rather than destroys. The system is walking the
+script pool when it runs, and destroying an entity swap-pops that pool
+underneath the walk — so it goes through the command buffer like every
+other structural change, and without one the function fails rather than
+corrupting. Instances whose entity has gone are dropped at the start of
+the next step, however it died.
+
+A script's `print` goes to the same reporter its errors do, but on a
+separate channel: output is not failure and must not read like it.
 
 Scripts run as a system — before the command flush and before transforms
 are recomputed — so a node a script moves this frame is drawn there this

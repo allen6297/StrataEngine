@@ -58,6 +58,28 @@ pub const Input = struct {
     }
 };
 
+/// Whether a key is held right now, by SDL's name for it ("Left", "Space",
+/// "A"). Names rather than an enum so scripts can ask for any key without the
+/// engine enumerating the keyboard.
+///
+/// This is held state, which is what gameplay wants. `Input.pressed` is
+/// edge-triggered — it answers "was it pressed this frame", a different
+/// question.
+pub fn isKeyDownNamed(name: [:0]const u8) bool {
+    const key = c.SDL_GetKeyFromName(name.ptr);
+    if (key == c.SDLK_UNKNOWN) return false;
+
+    const scancode = c.SDL_GetScancodeFromKey(key, null);
+    if (scancode == c.SDL_SCANCODE_UNKNOWN) return false;
+
+    var count: c_int = 0;
+    const state = c.SDL_GetKeyboardState(&count);
+    // Null before SDL video is initialised, which is the case in tests and in
+    // headless runs.
+    if (state == null or @as(c_int, @intCast(scancode)) >= count) return false;
+    return state[@intCast(scancode)];
+}
+
 pub const WindowOptions = struct {
     title: [:0]const u8 = "Strata",
     width: u32 = 1280,

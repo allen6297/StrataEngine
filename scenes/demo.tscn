@@ -5,6 +5,8 @@ transform2d/position = (0, 200)
 colorrect/size = (600, 60)
 colorrect/color = (0.3, 0.7, 0.35, 1)
 
+[node type="Node2D" name="Node6" parent="Ground"]
+
 [node type="ColorRect" name="Player" parent="."]
 transform2d/position = (-120, 0)
 colorrect/size = (60, 90)
