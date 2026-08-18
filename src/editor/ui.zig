@@ -32,6 +32,8 @@ const Registry = strata.scene.Registry;
 const ComponentInfo = strata.scene.registry.ComponentInfo;
 const FieldKind = strata.scene.registry.FieldKind;
 const Value = strata.scene.Value;
+const render = strata.render;
+const Vec2 = strata.math.Vec2;
 
 const indent_per_level = 14;
 
@@ -78,6 +80,11 @@ pub const Editor = struct {
     expanded: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
     /// Reset every frame; holds label text and other throwaway strings.
     scratch: std.heap.ArenaAllocator,
+    /// Where the viewport is looking. Editor state, not scene state — it is
+    /// not saved with the scene.
+    camera: render.Camera2D = .{},
+    draw_list: render.DrawList = .empty,
+
     /// Backs the output panel. Not per-frame: messages have to outlive the
     /// frame that produced them.
     log_arena: std.heap.ArenaAllocator,
@@ -126,6 +133,7 @@ pub const Editor = struct {
         self.expanded.deinit(self.gpa);
         self.rows.deinit(self.gpa);
         self.messages.deinit(self.gpa);
+        self.draw_list.deinit(self.gpa);
         self.log_arena.deinit();
         self.scratch.deinit();
         self.* = undefined;
@@ -187,6 +195,8 @@ pub fn frame(ed: *Editor) Allocator.Error!void {
             try treePanel(ed);
         } else if (std.mem.eql(u8, panel.id, layout_mod.panel_inspector)) {
             try inspectorPanel(ed);
+        } else if (std.mem.eql(u8, panel.id, layout_mod.panel_viewport)) {
+            try viewportPanel(ed);
         } else if (std.mem.eql(u8, panel.id, layout_mod.panel_output)) {
             try outputPanel(ed);
         } else {
@@ -588,6 +598,207 @@ fn inspectorPanel(ed: *Editor) Allocator.Error!void {
     try addComponentSection(ed, id, e);
 }
 
+// --- viewport ------------------------------------------------------------
+
+/// Draws the scene. The engine builds a draw list of screen-space quads and
+/// this submits them through dvui, which is what lets the viewport composite
+/// with the rest of the UI. A native SDL_GPU path for the runtime consumes the
+/// same list.
+fn viewportPanel(ed: *Editor) Allocator.Error!void {
+    var area = dvui.box(@src(), .{ .dir = .vertical }, .{
+        .expand = .both,
+        .background = true,
+        .color_fill = .{ .r = 0x1e, .g = 0x1e, .b = 0x22 },
+    });
+    defer area.deinit();
+
+    const rect = area.data().borderRectScale().r;
+    const scale = dvui.windowNaturalScale();
+    const viewport: Vec2 = .{ .x = rect.w / scale, .y = rect.h / scale };
+    if (viewport.x <= 0 or viewport.y <= 0) return;
+
+    handleViewportInput(ed, area.data(), rect, viewport, scale);
+
+    drawGrid(ed, rect, viewport, scale);
+
+    try ed.draw_list.build(ed.gpa, ed.world, ed.camera, viewport);
+    for (ed.draw_list.quads.items) |quad| {
+        fillQuad(quad.corners, rect, scale, .{
+            .r = channel(quad.color.r),
+            .g = channel(quad.color.g),
+            .b = channel(quad.color.b),
+            .a = channel(quad.color.a),
+        });
+    }
+
+    outlineSelection(ed, rect, viewport, scale);
+
+    dvui.label(@src(), "{d} drawn, {d} culled   zoom {d:.2}", .{
+        ed.draw_list.quads.items.len,
+        ed.draw_list.culled,
+        ed.camera.zoom,
+    }, .{ .font = captionFont(), .color_text = .{ .r = 0x99, .g = 0x99, .b = 0xa0 } });
+}
+
+fn channel(v: f32) u8 {
+    return @intFromFloat(std.math.clamp(v, 0, 1) * 255);
+}
+
+/// Viewport space is logical pixels from the panel's top-left; dvui draws in
+/// physical pixels from the window's.
+fn toScreen(p: Vec2, rect: dvui.Rect.Physical, scale: f32) dvui.Point.Physical {
+    return .{ .x = rect.x + p.x * scale, .y = rect.y + p.y * scale };
+}
+
+fn fillQuad(corners: [4]Vec2, rect: dvui.Rect.Physical, scale: f32, color: dvui.Color) void {
+    var path: dvui.Path.Builder = .init(dvui.currentWindow().lifo());
+    defer path.deinit();
+    for (corners) |corner| path.addPoint(toScreen(corner, rect, scale));
+    path.build().fillConvex(.{ .color = color });
+}
+
+fn fillLine(a: Vec2, b: Vec2, thickness: f32, rect: dvui.Rect.Physical, scale: f32, color: dvui.Color) void {
+    // A line is just a thin quad, which keeps this to one drawing primitive.
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const len = @sqrt(dx * dx + dy * dy);
+    if (len == 0) return;
+    const nx = -dy / len * thickness * 0.5;
+    const ny = dx / len * thickness * 0.5;
+
+    fillQuad(.{
+        .{ .x = a.x + nx, .y = a.y + ny },
+        .{ .x = b.x + nx, .y = b.y + ny },
+        .{ .x = b.x - nx, .y = b.y - ny },
+        .{ .x = a.x - nx, .y = a.y - ny },
+    }, rect, scale, color);
+}
+
+/// A grid at a power-of-ten spacing chosen so lines never crowd together,
+/// plus the world axes so the origin is findable at any zoom.
+fn drawGrid(ed: *Editor, rect: dvui.Rect.Physical, viewport: Vec2, scale: f32) void {
+    var spacing: f32 = 100;
+    while (spacing * ed.camera.zoom < 40) spacing *= 10;
+    while (spacing * ed.camera.zoom > 400) spacing /= 10;
+
+    const top_left = ed.camera.screenToWorld(.{}, viewport);
+    const bottom_right = ed.camera.screenToWorld(viewport, viewport);
+
+    const grid: dvui.Color = .{ .r = 0x2c, .g = 0x2c, .b = 0x33 };
+    const axis: dvui.Color = .{ .r = 0x50, .g = 0x50, .b = 0x5c };
+
+    var x = @floor(top_left.x / spacing) * spacing;
+    while (x <= bottom_right.x) : (x += spacing) {
+        const sx = ed.camera.worldToScreen(.{ .x = x, .y = 0 }, viewport).x;
+        const is_axis = @abs(x) < spacing * 0.01;
+        fillLine(
+            .{ .x = sx, .y = 0 },
+            .{ .x = sx, .y = viewport.y },
+            if (is_axis) 2 else 1,
+            rect,
+            scale,
+            if (is_axis) axis else grid,
+        );
+    }
+
+    var y = @floor(top_left.y / spacing) * spacing;
+    while (y <= bottom_right.y) : (y += spacing) {
+        const sy = ed.camera.worldToScreen(.{ .x = 0, .y = y }, viewport).y;
+        const is_axis = @abs(y) < spacing * 0.01;
+        fillLine(
+            .{ .x = 0, .y = sy },
+            .{ .x = viewport.x, .y = sy },
+            if (is_axis) 2 else 1,
+            rect,
+            scale,
+            if (is_axis) axis else grid,
+        );
+    }
+}
+
+fn outlineSelection(ed: *Editor, rect: dvui.Rect.Physical, viewport: Vec2, scale: f32) void {
+    const e = ed.doc.entityOf(ed.selected) orelse return;
+    const transform = ed.world.get(strata.scene.Transform2D, e) orelse return;
+    const shape = ed.world.get(render.ColorRect, e) orelse return;
+
+    const half = shape.size.scaled(0.5);
+    const local = [4]Vec2{
+        .{ .x = -half.x, .y = -half.y },
+        .{ .x = half.x, .y = -half.y },
+        .{ .x = half.x, .y = half.y },
+        .{ .x = -half.x, .y = half.y },
+    };
+
+    var corners: [4]Vec2 = undefined;
+    for (local, 0..) |corner, i| {
+        corners[i] = ed.camera.worldToScreen(transform.world.xform(corner), viewport);
+    }
+
+    const highlight: dvui.Color = .{ .r = 0xff, .g = 0xb0, .b = 0x30 };
+    for (0..4) |i| {
+        fillLine(corners[i], corners[(i + 1) % 4], 2, rect, scale, highlight);
+    }
+}
+
+/// Drag to pan, wheel to zoom. Zoom anchors on the cursor, so the point under
+/// it stays put.
+fn handleViewportInput(
+    ed: *Editor,
+    wd: *dvui.WidgetData,
+    rect: dvui.Rect.Physical,
+    viewport: Vec2,
+    scale: f32,
+) void {
+    for (dvui.events()) |*event| {
+        if (!dvui.eventMatchSimple(event, wd)) continue;
+
+        const me = switch (event.evt) {
+            .mouse => |m| m,
+            else => continue,
+        };
+        const local: Vec2 = .{
+            .x = (me.p.x - rect.x) / scale,
+            .y = (me.p.y - rect.y) / scale,
+        };
+
+        switch (me.action) {
+            .press => {
+                if (!me.button.pointer()) continue;
+                event.handle(@src(), wd);
+                dvui.captureMouse(wd, event.num);
+                dvui.dragPreStart(me.button, me.p, .{ .name = pan_drag, .cursor = .arrow_all });
+            },
+            .motion => {
+                if (!dvui.captured(wd.id)) continue;
+                if (dvui.dragging(me.p, pan_drag)) |delta| {
+                    event.handle(@src(), wd);
+                    // Drag moves the world with the cursor, so the camera moves
+                    // the other way.
+                    ed.camera.center = ed.camera.center.sub(.{
+                        .x = delta.x / scale / ed.camera.zoom,
+                        .y = delta.y / scale / ed.camera.zoom,
+                    });
+                }
+            },
+            .release => {
+                if (!me.button.pointer()) continue;
+                if (!dvui.captured(wd.id)) continue;
+                event.handle(@src(), wd);
+                dvui.captureMouse(null, event.num);
+                dvui.dragEnd();
+            },
+            .wheel_y => {
+                event.handle(@src(), wd);
+                const factor = std.math.pow(f32, 1.1, me.action.wheel_y);
+                ed.camera.zoomAround(local, viewport, factor);
+            },
+            else => {},
+        }
+    }
+}
+
+const pan_drag = "strata.viewport.pan";
+
 fn outputPanel(ed: *Editor) Allocator.Error!void {
     var scroll = dvui.scrollArea(@src(), .{}, .{ .expand = .both });
     defer scroll.deinit();
@@ -701,7 +912,7 @@ fn fieldRow(
 
     dvui.label(@src(), "{s}", .{field_name}, .{
         .id_extra = fieldKey(info, index, 0),
-        .min_size_content = .{ .w = 90 },
+        .min_size_content = .{ .w = 64 },
         .gravity_y = 0.5,
     });
 
@@ -713,7 +924,7 @@ fn fieldRow(
         .float => try scalarField(ed, id, e, info, index),
         .vec2 => try tupleField(ed, id, e, info, index, 2),
         .vec3 => try tupleField(ed, id, e, info, index, 3),
-        .quat => try tupleField(ed, id, e, info, index, 4),
+        .quat, .color => try tupleField(ed, id, e, info, index, 4),
     }
 }
 

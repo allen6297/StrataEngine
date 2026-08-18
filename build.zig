@@ -60,7 +60,7 @@ pub fn build(b: *std.Build) void {
     const dvui_dep = b.dependency("dvui", .{
         .target = target,
         .optimize = optimize,
-        .backend = .sdl3,
+        .backend = .sdl3gpu,
     });
 
     // The editor is its own module: it depends on the engine, and the engine
@@ -72,7 +72,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "Strata", .module = mod },
-            .{ .name = "dvui", .module = dvui_dep.module("dvui_sdl3") },
+            .{ .name = "dvui", .module = dvui_dep.module("dvui_sdl3gpu") },
         },
     });
 

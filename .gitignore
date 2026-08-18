@@ -4,6 +4,10 @@ zig-out/
 # Fetched dependency sources. build.zig.zon pins the URL and hash, so this
 # is reproducible rather than something to vendor.
 zig-pkg/
+# Local working clone of RoseGold. The engine consumes it as a
+# build.zig.zon dependency, so a checkout here is for local iteration only
+# and must not be committed as a gitlink.
+src/rosegold/
 
 # macOS
 .DS_Store

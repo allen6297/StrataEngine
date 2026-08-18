@@ -11,10 +11,11 @@ const Options = struct {
     frames: u32 = 0,
     headless: bool = false,
     dump_ui: bool = false,
-    screenshot: ?[:0]const u8 = null,
+    screenshot: ?[]const u8 = null,
     open: ?[]const u8 = null,
     scripted_drag: ?[2]u32 = null,
     scripted_save: bool = false,
+    scripted_drag_px: ?[4]f32 = null,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -34,7 +35,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--screenshot")) {
             i += 1;
             if (i == args.len) return error.MissingScreenshotPath;
-            options.screenshot = try gpa.dupeZ(u8, args[i]);
+            options.screenshot = try gpa.dupe(u8, args[i]);
         } else if (std.mem.eql(u8, arg, "--frames")) {
             i += 1;
             if (i == args.len) return error.MissingFrameCount;
@@ -47,6 +48,14 @@ pub fn main(init: std.process.Init) !void {
                 try std.fmt.parseInt(u32, args[i + 1], 10),
             };
             i += 1;
+        } else if (std.mem.eql(u8, arg, "--drag-px")) {
+            if (i + 4 >= args.len) return error.MissingDragPoints;
+            var pts: [4]f32 = undefined;
+            for (&pts) |*v| {
+                i += 1;
+                v.* = try std.fmt.parseFloat(f32, args[i]);
+            }
+            options.scripted_drag_px = pts;
         } else if (std.mem.eql(u8, arg, "--save-now")) {
             options.scripted_save = true;
         } else if (std.mem.eql(u8, arg, "--open")) {
@@ -66,13 +75,13 @@ pub fn main(init: std.process.Init) !void {
     if (options.editor) {
         try editor.app.run(gpa, .{
             .io = init.io,
-            .environ_map = init.environ_map,
             .frames = options.frames,
             .dump_ui = if (options.dump_ui) stdout else null,
             .screenshot = options.screenshot,
             .open = options.open,
             .scripted_drag = options.scripted_drag,
             .scripted_save = options.scripted_save,
+            .scripted_drag_px = options.scripted_drag_px,
         });
         if (options.dump_ui) try stdout.flush();
         return;

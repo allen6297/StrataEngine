@@ -40,6 +40,7 @@ pub const FieldKind = enum {
     vec2,
     vec3,
     quat,
+    color,
     asset,
     /// Written as `path("../Player")` and resolved to a handle after load.
     entity,
@@ -245,6 +246,7 @@ fn kindOf(comptime T: type, comptime field_name: []const u8, comptime F: type) F
     if (F == math.Vec2) return .vec2;
     if (F == math.Vec3) return .vec3;
     if (F == math.Quat) return .quat;
+    if (F == math.Color) return .color;
     if (F == assets.AssetId) return .asset;
     if (F == Entity) return .entity;
     if (F == []const u8) return .string;
@@ -389,6 +391,16 @@ fn writeField(comptime F: type, dst: *F, v: Value) FieldError!void {
         };
         return;
     }
+    if (F == math.Color) {
+        const t = try tupleOf(v, 4);
+        dst.* = .{
+            .r = @floatCast(t[0]),
+            .g = @floatCast(t[1]),
+            .b = @floatCast(t[2]),
+            .a = @floatCast(t[3]),
+        };
+        return;
+    }
     if (F == assets.AssetId) {
         dst.* = switch (v) {
             .asset => |id| id,
@@ -426,6 +438,7 @@ fn readField(comptime F: type, src: F) FieldError!Value {
     if (F == math.Vec2) return .tuple2(src.x, src.y);
     if (F == math.Vec3) return .tuple3(src.x, src.y, src.z);
     if (F == math.Quat) return .tuple4(src.x, src.y, src.z, src.w);
+    if (F == math.Color) return .tuple4(src.r, src.g, src.b, src.a);
     if (F == assets.AssetId) return .{ .asset = src };
     if (F == []const u8) return .{ .string = src };
 

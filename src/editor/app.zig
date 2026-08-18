@@ -26,7 +26,6 @@ const Editor = ui.Editor;
 
 pub const Options = struct {
     io: std.Io,
-    environ_map: ?*std.process.Environ.Map = null,
     /// Stop after this many frames. 0 runs until the window is closed; a
     /// non-zero value is for smoke-testing without a person at the keyboard.
     frames: u32 = 0,
@@ -38,7 +37,7 @@ pub const Options = struct {
     dump_ui: ?*std.Io.Writer = null,
     /// Write the last frame to this path as a BMP. Same purpose as `dump_ui`:
     /// checking the editor without a person in front of it.
-    screenshot: ?[:0]const u8 = null,
+    screenshot: ?[]const u8 = null,
     /// Scene file to open. Without one the editor starts on a bare root.
     open: ?[]const u8 = null,
     /// Drag the Nth visible tree row onto the Mth, as `.{ from, to }`. Injects
@@ -48,6 +47,9 @@ pub const Options = struct {
     /// Inject Ctrl+S, so the save path can be exercised without a person to
     /// click the button.
     scripted_save: bool = false,
+    /// Drag between two raw physical points, for anything not addressed by
+    /// row index — panel dividers, for instance.
+    scripted_drag_px: ?[4]f32 = null,
 };
 
 pub fn run(gpa: Allocator, options: Options) !void {
@@ -110,7 +112,7 @@ pub fn run(gpa: Allocator, options: Options) !void {
 
     var backend = try dvui.backend.initWindow(.{
         .io = options.io,
-        .environ_map = options.environ_map,
+        .allocator = gpa,
         .size = .{ .w = options.width, .h = options.height },
         .min_size = .{ .w = 640, .h = 400 },
         .vsync = true,
@@ -144,16 +146,26 @@ pub fn run(gpa: Allocator, options: Options) !void {
 
         const nstime = win.beginWait(interrupted);
         try win.begin(nstime);
-        try backend.addAllEvents(&win);
+        _ = try backend.addAllEvents(&win);
 
         // Injected after the first frame, once rows have real rectangles.
         if (options.scripted_drag) |rows| {
             try scriptDrag(&win, &editor, rows[0], rows[1], frames);
         }
         // Late enough to land after a scripted drag has completed.
+        if (options.scripted_drag_px) |p| {
+            try replayDrag(&win, .{ .x = p[0], .y = p[1] }, .{ .x = p[2], .y = p[3] }, frames);
+        }
         if (options.scripted_save and frames == 8) {
             _ = try win.addEventKey(.{ .code = .s, .action = .down, .mod = .lcontrol });
         }
+
+        // Redirects this frame's rendering into an offscreen texture. Backend
+        // agnostic, unlike reading pixels back off the swapchain.
+        var picture = if (options.screenshot != null and last_frame)
+            dvui.Picture.start(dvui.windowRectPixels())
+        else
+            null;
 
         handleShortcuts(&editor);
         try ui.frame(&editor);
@@ -169,15 +181,13 @@ pub fn run(gpa: Allocator, options: Options) !void {
             .gpa = gpa,
         }) catch {};
 
-        // The capture has to sit between rendering and presenting: reading
-        // pixels back after the present returns whatever the swap left behind,
-        // which is either the previous frame or nothing at all. `end` skips the
-        // draw when `endRendering` has already run, then presents as usual.
-        if (options.screenshot) |path| {
-            if (last_frame) {
-                win.endRendering(.{});
-                saveScreenshot(&backend, path);
-            }
+        // The capture has to sit between rendering and presenting; `end` skips
+        // the draw when `endRendering` has already run, then presents as usual.
+        if (picture) |*p| {
+            win.endRendering(.{});
+            p.stop();
+            savePicture(p, options.io, options.screenshot.?);
+            p.deinit();
         }
 
         const end_micros = try win.end(.{});
@@ -209,7 +219,10 @@ fn scriptDrag(win: *dvui.Window, editor: *Editor, from: u32, to: u32, frame: u32
     const start: dvui.Point.Physical = .{ .x = source.x + source.w * 0.5, .y = source.y + source.h * 0.5 };
     // Aim at the middle band, which is the "make it a child" zone.
     const end: dvui.Point.Physical = .{ .x = target.x + target.w * 0.5, .y = target.y + target.h * 0.5 };
+    try replayDrag(win, start, end, frame);
+}
 
+fn replayDrag(win: *dvui.Window, start: dvui.Point.Physical, end: dvui.Point.Physical, frame: u32) !void {
     switch (frame) {
         2 => {
             _ = try win.addEventMouseMotion(.{ .pt = start });
@@ -237,16 +250,20 @@ fn expandAll(editor: *Editor, id: document.NodeId) Allocator.Error!void {
     }
 }
 
-fn saveScreenshot(backend: *dvui.backend, path: [:0]const u8) void {
-    const c = dvui.backend.c;
-    const surface = c.SDL_RenderReadPixels(backend.renderer, null) orelse {
-        std.log.err("screenshot: SDL_RenderReadPixels failed", .{});
+fn savePicture(picture: *dvui.Picture, io: std.Io, path: []const u8) void {
+    var file = std.Io.Dir.cwd().createFile(io, path, .{}) catch |err| {
+        std.log.err("screenshot: could not create {s}: {s}", .{ path, @errorName(err) });
         return;
     };
-    defer c.SDL_DestroySurface(surface);
-    if (!c.SDL_SaveBMP(surface, path.ptr)) {
-        std.log.err("screenshot: SDL_SaveBMP failed", .{});
-    }
+    defer file.close(io);
+
+    var buffer: [4096]u8 = undefined;
+    var writer = file.writer(io, &buffer);
+    picture.png(&writer.interface) catch |err| {
+        std.log.err("screenshot: {s}", .{@errorName(err)});
+        return;
+    };
+    writer.interface.flush() catch {};
 }
 
 fn applyPendingLayout(gpa: Allocator, editor: *Editor, layout: *dvui.DockingWidget.Layout.DockLayout) void {

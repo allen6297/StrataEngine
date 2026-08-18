@@ -21,23 +21,46 @@ const DockLayout = dvui.DockingWidget.Layout.DockLayout;
 const Snapshot = dvui.DockingWidget.Layout.Snapshot;
 const PanelId = dvui.DockingWidget.Layout.PanelId;
 
+pub const panel_viewport = "Viewport";
 pub const panel_scene = "Scene";
 pub const panel_inspector = "Inspector";
 pub const panel_output = "Output";
 
-pub const all_panels = [_]PanelId{ panel_scene, panel_inspector, panel_output };
+pub const all_panels = [_]PanelId{ panel_viewport, panel_scene, panel_inspector, panel_output };
 
 pub const layout_file = "editor-layout.zon";
 
-/// Scene tree on the left, inspector on the right, output beneath it.
+/// Viewport in the middle, scene tree left, inspector right, output beneath
+/// the viewport.
+///
+/// Built from a snapshot rather than with `splitLeaf`, because splitting
+/// always halves and the viewport deserves most of the window.
 pub fn buildDefault(gpa: Allocator) !DockLayout {
-    var layout = try DockLayout.initSingleLeaf(gpa, panel_scene);
-    errdefer layout.deinit();
+    const scene_leaf: Snapshot.Tree = .{ .leaf = .{ .tabs = &.{panel_scene} } };
+    const viewport_leaf: Snapshot.Tree = .{ .leaf = .{ .tabs = &.{panel_viewport} } };
+    const output_leaf: Snapshot.Tree = .{ .leaf = .{ .tabs = &.{panel_output} } };
+    const inspector_leaf: Snapshot.Tree = .{ .leaf = .{ .tabs = &.{panel_inspector} } };
 
-    try layout.splitLeaf(layout.root, .right, panel_inspector);
-    const inspector = layout.findPanel(panel_inspector).?;
-    try layout.splitLeaf(inspector, .bottom, panel_output);
-    return layout;
+    const centre: Snapshot.Tree = .{ .split = .{
+        .dir = .vertical,
+        .ratio = 0.74,
+        .first = &viewport_leaf,
+        .second = &output_leaf,
+    } };
+    const centre_and_right: Snapshot.Tree = .{ .split = .{
+        .dir = .horizontal,
+        .ratio = 0.68,
+        .first = &centre,
+        .second = &inspector_leaf,
+    } };
+    const root: Snapshot.Tree = .{ .split = .{
+        .dir = .horizontal,
+        .ratio = 0.2,
+        .first = &scene_leaf,
+        .second = &centre_and_right,
+    } };
+
+    return DockLayout.fromSnapshot(gpa, .{ .root = root });
 }
 
 // --- persistence ---------------------------------------------------------

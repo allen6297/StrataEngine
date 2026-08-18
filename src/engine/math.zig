@@ -114,6 +114,21 @@ pub const Quat = struct {
     }
 };
 
+/// Linear RGBA, 0..1. Written in scene files as `(r, g, b, a)`.
+pub const Color = struct {
+    r: f32 = 1,
+    g: f32 = 1,
+    b: f32 = 1,
+    a: f32 = 1,
+
+    pub const white: Color = .{};
+    pub const black: Color = .{ .r = 0, .g = 0, .b = 0 };
+
+    pub fn init(r: f32, g: f32, b: f32, a: f32) Color {
+        return .{ .r = r, .g = g, .b = b, .a = a };
+    }
+};
+
 /// A 3x3 matrix held as three column vectors.
 pub const Mat3 = struct {
     c0: Vec3 = .{ .x = 1 },

@@ -9,7 +9,7 @@ A Godot-like game engine. 2D and 3D, built-in editor, own scripting language.
 | Library   | Implementation                       |
 |-----------|--------------------------------------|
 | Zig       | Engine implementation language       |
-| SDL 3     | Window, input, GPU — built from source |
+| SDL 3     | Window, input, GPU — built from source, SDL_GPU |
 | zphysics  | 3D physics — Jolt + JoltC bindings   |
 | Box2D 3.x | 2D physics — C API, via `@cImport`   |
 | dvui      | Editor UI — **temporary**, see below |
@@ -26,7 +26,9 @@ system SDL would mean needing a matching one installed for every target
 you export to — which is the thing the Zig toolchain otherwise makes
 unnecessary.
 
-**On dvui:** scaffolding only. Once Strata's own UI nodes can host the
+**On dvui:** scaffolding only, and on its `sdl3gpu` backend so the editor
+UI and the engine renderer share one graphics API rather than running
+SDL_Renderer and SDL_GPU side by side in the same process. Once Strata's own UI nodes can host the
 editor, the editor moves onto them and dvui is dropped — maintaining two
 UI systems for one product isn't worth it. It is pinned to exactly the
 SDL package the engine uses; two different SDL packages would each build
@@ -190,6 +192,29 @@ into known types, and a scene is heterogeneous nodes with arbitrary
 component sets — precisely the schema-unknown case, which would land in a
 `Value` tree anyway.
 
+## | Rendering
+
+The renderer builds a **draw list** — a flat array of screen-space quads —
+and stops there. Rasterising it belongs to a backend: the editor viewport
+submits the list through dvui so it composites with the rest of the UI,
+and the runtime will submit the same list through SDL_GPU directly.
+
+That split is what keeps the part worth testing on the engine's side of
+the line. Camera maths, the world-to-screen chain and culling are plain
+functions over plain data, and none of them need a GPU to check.
+
+The first renderable is `ColorRect`, a solid rectangle centred on its
+node. Centred rather than corner-anchored so rotation and scale behave
+the way a transform gizmo will imply. It is a rectangle rather than a
+sprite because nothing can reference a texture yet — `AssetId` has no
+import pipeline behind it. `Sprite2D` arrives with that and slots into the
+same list.
+
+Writing an engine-native SDL_GPU pass means authoring and cross-compiling
+shaders to SPIR-V, MSL and DXIL, which is a build-system dependency worth
+taking on deliberately rather than in passing. Until then dvui's pipeline
+does the rasterising and the draw list stays the contract between them.
+
 ## | Frame
 
     input -> systems/scripts -> command flush -> hierarchy refresh
@@ -230,9 +255,10 @@ ordered insert. Putting a node back under its old parent is not enough if
 it lands at the end of a list it used to sit in the middle of; sibling
 order is authoring data.
 
-**Panels are docked, not fixed.** Scene tree, inspector and output are
-panels in a dvui dockspace: draggable between sockets, splittable,
-tabbable, floatable and closable. The arrangement is saved to
+**Panels are docked, not fixed.** Viewport, scene tree, inspector and
+output are panels in a dvui dockspace: draggable between sockets,
+resizable by their dividers, splittable, tabbable, floatable and
+closable. The arrangement is saved to
 `editor-layout.zon` on exit and restored on the next run — ZON because it
 is config with a known schema, which is the line the format rules already
 draw. dvui's own snapshot is a pointer tree that will not serialise, so it
