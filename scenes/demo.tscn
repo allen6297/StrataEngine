@@ -1,0 +1,23 @@
+[node type="Node2D" name="World"]
+
+[node type="ColorRect" name="Ground" parent="."]
+transform2d/position = (0, 200)
+colorrect/size = (600, 60)
+colorrect/color = (0.3, 0.7, 0.35, 1)
+
+[node type="ColorRect" name="Player" parent="."]
+transform2d/position = (-120, 0)
+colorrect/size = (60, 90)
+colorrect/color = (0.9, 0.45, 0.3, 1)
+
+[node type="ColorRect" name="Weapon" parent="Player"]
+transform2d/position = (50, -10)
+transform2d/rotation = 0.6
+colorrect/size = (70, 14)
+colorrect/color = (0.85, 0.85, 0.9, 1)
+
+[node type="ColorRect" name="Crate" parent="."]
+transform2d/position = (140, 120)
+transform2d/rotation = 0.3
+colorrect/size = (80, 80)
+colorrect/color = (0.75, 0.6, 0.3, 1)

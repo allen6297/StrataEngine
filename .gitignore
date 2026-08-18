@@ -9,5 +9,10 @@ zig-pkg/
 # and must not be committed as a gitlink.
 src/rosegold/
 
+# Editor working files: the saved panel layout is per-machine, and
+# screenshots are debug output.
+editor-layout.zon
+strata-frame.png
+
 # macOS
 .DS_Store
