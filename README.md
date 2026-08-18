@@ -342,6 +342,32 @@ The screenshot is taken between rendering and presenting. Reading pixels
 back afterwards returns whatever the buffer swap left behind, which is
 either the previous frame or nothing at all.
 
+## | Pack file
+
+One blob holding named entries — scenes now, assets and compiled bytecode
+later. Read whole and indexed, so a lookup is a slice rather than a copy.
+
+    magic   "STRATAPK"      8 bytes
+    version u32
+    count   u32
+    entries count * 16      name_offset, name_len, data_offset, data_len
+    names   ...
+    data    ...
+
+Offsets are relative to the start of the pack rather than the file, which
+is what lets the same bytes work either standalone or appended to a copy
+of the runtime.
+
+A `boot` entry names the scene to start, so the runtime never has to guess
+which of several scenes is the entry point.
+
+Everything treating a pack as untrusted is deliberate. A truncated
+download or a failed export is a normal thing to meet, so bad offsets,
+impossible lengths and future versions are errors rather than
+out-of-bounds reads. Distinguishing "no pack appended" from "a pack, but
+broken" matters too: a bare runtime's last 8 bytes are arbitrary, so the
+trailer is only believed when the magic is actually there.
+
 ## | Scripting
 
 RoseGold attaches as a `Script` component. A script system iterates
@@ -400,8 +426,15 @@ concerns: anchoring, controller focus, per-project theming.
 scenes, assets, and compiled RoseGold bytecode. Single-file export
 appends the pack to a copy of the runtime and writes the offset in the
 trailing 8 bytes; at startup the runtime seeks `EOF-8`, and falls back to
-a `game.pck` beside the executable. Appending invalidates code signatures
-on macOS and Windows, so export re-signs afterward.
+a `game.pck` beside the executable.
+
+Re-signing after appending does not work on macOS, contrary to what this
+file used to say. `codesign` rejects an appended Mach-O outright — "main
+executable failed strict validation" — because the trailing bytes sit
+outside what the format describes. The binary still runs locally, so
+export reports the refusal rather than failing. Distributing on macOS
+therefore wants the pack as a `game.pck` inside a .app bundle rather than
+appended, which is why the runtime supports both.
 
 Zig cross-compiles anywhere from anywhere, so the runtime is built on
 demand at export time. No downloadable export templates.

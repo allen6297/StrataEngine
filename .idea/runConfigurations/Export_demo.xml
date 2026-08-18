@@ -1,0 +1,6 @@
+<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="Export demo" type="ZIGBRAINS_BUILD" factoryName="ZIGBRAINS_BUILD">
+    <ZigBrainsOption name="buildSteps" value="run -- --export dist/DemoGame --open scenes/demo.tscn" />
+    <method v="2" />
+  </configuration>
+</component>

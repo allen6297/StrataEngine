@@ -27,6 +27,13 @@ const Options = struct {
     screenshot: ?[:0]const u8 = null,
 };
 
+/// Directory holding this executable, via SDL so it does not depend on the
+/// working directory. SDL owns the string.
+fn basePath() ?[]const u8 {
+    const raw = strata.platform.c.SDL_GetBasePath() orelse return null;
+    return std.mem.span(raw);
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa: std.mem.Allocator = init.arena.allocator();
     const args = try init.minimal.args.toSlice(gpa);
@@ -76,19 +83,54 @@ pub fn main(init: std.process.Init) !void {
     var scene: ?strata.scene.Scene = null;
     defer if (scene) |*s| s.deinit(gpa);
 
-    if (options.scene) |path| {
+    // A shipped game carries its content: appended to this binary, or in a
+    // game.pck beside it. A scene path on the command line is the development
+    // path, and loses to a mounted pack so an exported game cannot be pointed
+    // at someone else's content.
+    var mounted = try strata.pack.mount(
+        gpa,
+        init.io,
+        if (args.len > 0) args[0] else null,
+        basePath(),
+    );
+    defer if (mounted) |*p| p.deinit();
+
+    var source_name: []const u8 = "";
+    const source: ?[]const u8 = blk: {
+        if (mounted) |*p| {
+            const boot = p.get(strata.pack.boot_entry) orelse {
+                std.log.err("pack has no '{s}' entry naming the scene to start", .{strata.pack.boot_entry});
+                return error.PackHasNoBootScene;
+            };
+            source_name = boot;
+            break :blk p.get(boot) orelse {
+                std.log.err("pack boots '{s}', which it does not contain", .{boot});
+                return error.PackHasNoBootScene;
+            };
+        }
+        if (options.scene) |path| {
+            source_name = path;
+            break :blk try std.Io.Dir.cwd().readFileAlloc(
+                init.io,
+                path,
+                gpa,
+                .limited(strata.scene.loader.max_scene_bytes),
+            );
+        }
+        break :blk null;
+    };
+
+    if (source) |text| {
         var diag: strata.scene.format.Diagnostic = .{};
-        scene = strata.scene.loader.loadFile(
+        scene = strata.scene.loader.loadSource(
             gpa,
-            init.io,
             &world,
             &tree,
             strata.scene.builtin_registry,
-            .cwd(),
-            path,
+            text,
             &diag,
         ) catch |err| {
-            std.log.err("{s}:{d}:{d}: {s}", .{ path, diag.line, diag.column, diag.message() });
+            std.log.err("{s}:{d}:{d}: {s}", .{ source_name, diag.line, diag.column, diag.message() });
             return err;
         };
     }
@@ -105,9 +147,10 @@ pub fn main(init: std.process.Init) !void {
         while (options.frames == 0 or frame < options.frames) : (frame += 1) {
             try strata.app.step(stage);
         }
-        try stdout.print("strata_runtime: {d} headless frames, {d} nodes\n", .{
+        try stdout.print("strata_runtime: {d} headless frames, {d} nodes, {s}\n", .{
             frame,
             world.count(strata.Node),
+            if (mounted != null) "packed" else "loose",
         });
         try stdout.flush();
         return;
@@ -140,8 +183,9 @@ pub fn main(init: std.process.Init) !void {
     var camera: strata.render.Camera2D = .{};
     const clear: strata.math.Color = .{ .r = 0.06, .g = 0.06, .b = 0.08, .a = 1 };
 
-    try stdout.print("strata_runtime: {s}, {d} nodes\n", .{
-        if (options.scene) |p| p else "no scene",
+    try stdout.print("strata_runtime: {s} ({s}), {d} nodes\n", .{
+        if (source_name.len > 0) source_name else "no scene",
+        if (mounted != null) "packed" else "loose",
         world.count(strata.Node),
     });
     try stdout.flush();

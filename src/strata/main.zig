@@ -13,6 +13,9 @@ const Options = struct {
     dump_ui: bool = false,
     screenshot: ?[]const u8 = null,
     open: ?[]const u8 = null,
+    /// Export to this path instead of opening the editor.
+    export_to: ?[]const u8 = null,
+    sign: bool = true,
     scripted_drag: ?[2]u32 = null,
     scripted_save: bool = false,
     scripted_drag_px: ?[4]f32 = null,
@@ -58,6 +61,12 @@ pub fn main(init: std.process.Init) !void {
             options.scripted_drag_px = pts;
         } else if (std.mem.eql(u8, arg, "--save-now")) {
             options.scripted_save = true;
+        } else if (std.mem.eql(u8, arg, "--no-sign")) {
+            options.sign = false;
+        } else if (std.mem.eql(u8, arg, "--export")) {
+            i += 1;
+            if (i == args.len) return error.MissingExportPath;
+            options.export_to = args[i];
         } else if (std.mem.eql(u8, arg, "--open")) {
             i += 1;
             if (i == args.len) return error.MissingScenePath;
@@ -71,6 +80,37 @@ pub fn main(init: std.process.Init) !void {
     var stdout_buffer: [1024]u8 = undefined;
     var stdout_file_writer: Io.File.Writer = .init(.stdout(), init.io, &stdout_buffer);
     const stdout = &stdout_file_writer.interface;
+
+    if (options.export_to) |out_path| {
+        const scene = options.open orelse {
+            std.log.err("--export needs --open <scene> to say what the game boots into", .{});
+            return error.BadUsage;
+        };
+        const report = editor.exporter.run(gpa, init.io, .{
+            .scenes = &.{scene},
+            .output_path = out_path,
+            .sign = options.sign,
+        }) catch |err| {
+            std.log.err("export failed: {s}", .{@errorName(err)});
+            return err;
+        };
+        try stdout.print("exported {s}: {d} entries, {d} bytes{s}\n", .{
+            out_path,
+            report.entries,
+            report.bytes_written,
+            if (report.signed) ", signed" else "",
+        });
+        if (report.sign_refused) {
+            try stdout.writeAll(
+                \\warning: codesign refused the appended binary, so it is unsigned.
+                \\  It still runs locally. For distribution on macOS, ship the pack as
+                \\  a game.pck beside the executable inside a .app bundle instead.
+                \\
+            );
+        }
+        try stdout.flush();
+        return;
+    }
 
     if (options.editor) {
         try editor.app.run(gpa, .{
