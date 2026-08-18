@@ -24,6 +24,7 @@ const assets = @import("assets.zig");
 const ecs = @import("ecs.zig");
 const math = @import("math.zig");
 const scene = @import("scene.zig");
+const text = @import("text.zig");
 
 const Entity = ecs.Entity;
 const World = ecs.World;
@@ -65,6 +66,10 @@ pub const Quad = struct {
     /// texture object; the draw list stays free of GPU handles so both
     /// backends can consume it.
     texture: AssetId = .none,
+    /// The region of `texture` to sample, in 0..1. The whole image by
+    /// default; a sub-rect is what lets one texture hold many pictures — a
+    /// glyph atlas, a sprite sheet — without a texture bind per quad.
+    uv: Bounds = .{ .min = .{ .x = 0, .y = 0 }, .max = .{ .x = 1, .y = 1 } },
 
     /// Axis-aligned bounds, for culling and hit-testing.
     pub fn bounds(q: Quad) Bounds {
@@ -169,6 +174,18 @@ pub fn activeCamera(world: *const World) ?Camera2D {
 
 /// Answers "how big is this texture", so a sprite that did not specify a size
 /// can use the image's own. Supplied by whoever owns the loaded textures.
+/// The screen point an anchor refers to.
+fn anchorOrigin(anchor: Anchor, viewport: Vec2) Vec2 {
+    return switch (anchor) {
+        .world => .{},
+        .top_left => .{},
+        .top_right => .init(viewport.x, 0),
+        .bottom_left => .init(0, viewport.y),
+        .bottom_right => viewport,
+        .centre => viewport.scaled(0.5),
+    };
+}
+
 /// Whether a convex quad contains a point.
 ///
 /// Sign of the cross product against each edge: inside means the point is on
@@ -200,6 +217,54 @@ pub const TextureSizes = struct {
     fn lookupNothing(ctx: ?*anyopaque, id: AssetId) ?Vec2 {
         _ = ctx;
         _ = id;
+        return null;
+    }
+};
+
+/// Where UI sits, relative to the screen rather than the world.
+///
+/// A label pinned to a corner must not scroll with the camera, and expressing
+/// that by moving the node every frame is the thing every engine ends up
+/// providing a way to avoid.
+pub const Anchor = enum {
+    /// Positioned in the world like everything else, and scrolls with it.
+    world,
+    top_left,
+    top_right,
+    bottom_left,
+    bottom_right,
+    centre,
+};
+
+pub const Align = enum { left, centre, right };
+
+pub const Label = struct {
+    pub const component_name = "label";
+
+    text: []const u8 = "",
+    /// Pixel height the font is rasterised at. One atlas per size, so a scene
+    /// using three sizes builds three atlases.
+    size: f32 = 24,
+    color: Color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
+    anchor: Anchor = .world,
+    /// Which end of the text the node's position refers to.
+    alignment: Align = .left,
+};
+
+/// Supplies the glyph atlas for a given pixel size.
+///
+/// Like `TextureSizes`: the draw list needs the answer and has no business
+/// owning a font cache, so whoever does supplies one.
+pub const Fonts = struct {
+    ctx: ?*anyopaque = null,
+    atlas: *const fn (ctx: ?*anyopaque, size: f32) ?*text.Atlas,
+
+    /// No font available, so labels are skipped rather than drawn as boxes.
+    pub const none: Fonts = .{ .atlas = lookupNothing };
+
+    fn lookupNothing(ctx: ?*anyopaque, size: f32) ?*text.Atlas {
+        _ = ctx;
+        _ = size;
         return null;
     }
 };
@@ -257,6 +322,18 @@ pub const DrawList = struct {
         viewport: Vec2,
         sizes: TextureSizes,
     ) Allocator.Error!void {
+        return self.buildAll(gpa, world, camera, viewport, sizes, .none);
+    }
+
+    pub fn buildAll(
+        self: *DrawList,
+        gpa: Allocator,
+        world: *const World,
+        camera: Camera2D,
+        viewport: Vec2,
+        sizes: TextureSizes,
+        fonts: Fonts,
+    ) Allocator.Error!void {
         self.quads.clearRetainingCapacity();
         self.culled = 0;
 
@@ -277,6 +354,93 @@ pub const DrawList = struct {
 
                 try self.emit(gpa, world, e, camera, viewport, screen, size, sprite.color, sprite.texture);
             }
+        }
+
+        // Last, so text draws over the scene rather than under it. Anything
+        // that needs to be behind text is not text.
+        if (world.pool(Label)) |pool| {
+            for (pool.entities(), pool.values()) |e, label| {
+                try self.emitLabel(gpa, world, e, camera, viewport, screen, label, fonts);
+            }
+        }
+    }
+
+    /// Lays a label out and emits one quad per glyph.
+    ///
+    /// Glyphs are placed in screen space, not world space, and never rotate
+    /// or scale with the node. Text that follows a transform is a different
+    /// feature and a much harder one; every engine that offers both keeps
+    /// them apart.
+    fn emitLabel(
+        self: *DrawList,
+        gpa: Allocator,
+        world: *const World,
+        e: Entity,
+        camera: Camera2D,
+        viewport: Vec2,
+        screen: Bounds,
+        label: Label,
+        fonts: Fonts,
+    ) Allocator.Error!void {
+        if (label.text.len == 0) return;
+        const atlas = fonts.atlas(fonts.ctx, label.size) orelse return;
+
+        const anchor_point = anchorOrigin(label.anchor, viewport);
+        const offset: Vec2 = if (world.get(Transform2D, e)) |t|
+            switch (label.anchor) {
+                // A world-space label projects through the camera; an anchored
+                // one treats its position as an offset from the screen corner.
+                .world => camera.worldToScreen(t.world.origin, viewport),
+                else => anchor_point.add(t.world.origin),
+            }
+        else
+            anchor_point;
+
+        const width = atlas.measure(label.text) catch return;
+        const start_x = switch (label.alignment) {
+            .left => offset.x,
+            .centre => offset.x - width * 0.5,
+            .right => offset.x - width,
+        };
+
+        // The pen sits on the baseline, and a caller thinks in terms of the
+        // top of the text, so the ascent is added once here.
+        var pen: Vec2 = .init(start_x, offset.y + atlas.metrics.ascent);
+        var previous: ?u21 = null;
+
+        var it = text.codepoints(label.text);
+        while (it.next()) |codepoint| {
+            const glyph = atlas.glyph(codepoint) catch return;
+            if (previous) |p| pen.x += atlas.kerning(p, codepoint);
+            previous = codepoint;
+
+            if (glyph.width > 0 and glyph.height > 0) {
+                const min: Vec2 = .init(pen.x + glyph.bearing.x, pen.y + glyph.bearing.y);
+                const max: Vec2 = .init(
+                    min.x + @as(f32, @floatFromInt(glyph.width)),
+                    min.y + @as(f32, @floatFromInt(glyph.height)),
+                );
+
+                const quad: Quad = .{
+                    .corners = .{
+                        min,
+                        .init(max.x, min.y),
+                        max,
+                        .init(min.x, max.y),
+                    },
+                    .entity = e,
+                    .color = label.color,
+                    .texture = atlas.texture,
+                    .uv = atlas.uv(glyph),
+                };
+
+                if (quad.bounds().overlaps(screen)) {
+                    try self.quads.append(gpa, quad);
+                } else {
+                    self.culled += 1;
+                }
+            }
+            pen.x += glyph.advance;
         }
     }
 
@@ -581,4 +745,196 @@ test "picking respects rotation" {
     // would get both wrong.
     try testing.expectEqual(e, list.pick(.init(400, 380)));
     try testing.expectEqual(Entity.none, list.pick(.init(480, 300)));
+}
+
+/// A font atlas for tests. Skips when the machine has no system font.
+const TestFonts = struct {
+    atlas: *text.Atlas,
+
+    fn fonts(self: *TestFonts) Fonts {
+        return .{ .ctx = self, .atlas = lookup };
+    }
+
+    fn lookup(ctx: ?*anyopaque, size: f32) ?*text.Atlas {
+        _ = size;
+        const self: *TestFonts = @ptrCast(@alignCast(ctx.?));
+        return self.atlas;
+    }
+};
+
+fn openTestFont(gpa: Allocator) !?[]u8 {
+    const candidates = [_][]const u8{
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    };
+    for (candidates) |path| {
+        return std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, gpa, .limited(32 << 20)) catch continue;
+    }
+    return null;
+}
+
+test "a label emits one quad per visible glyph" {
+    const gpa = testing.allocator;
+    const bytes = (try openTestFont(gpa)) orelse return error.SkipZigTest;
+    defer gpa.free(bytes);
+
+    var font = try text.Font.open(bytes);
+    defer font.close();
+    var atlas: text.Atlas = try .init(gpa, &font, 24, @enumFromInt(9001), 512);
+    defer atlas.deinit();
+    var provider: TestFonts = .{ .atlas = &atlas };
+
+    var f: Fixture = .init(gpa);
+    defer f.deinit();
+
+    const e = try f.world.create();
+    try f.tree.addRoot(&f.world, e);
+    _ = try f.world.add(e, Transform2D{});
+    _ = try f.world.add(e, Label{ .text = "Hi there", .anchor = .top_left });
+    try f.propagate();
+
+    var list: DrawList = .empty;
+    defer list.deinit(gpa);
+    try list.buildAll(gpa, &f.world, .{}, .init(800, 600), .none, provider.fonts());
+
+    // Seven visible glyphs: the space has metrics but no picture.
+    try testing.expectEqual(@as(usize, 7), list.quads.items.len);
+    // All from the one atlas, so this is a single batch.
+    for (list.quads.items) |quad| {
+        try testing.expectEqual(atlas.texture, quad.texture);
+        try testing.expectEqual(e, quad.entity);
+    }
+}
+
+test "empty text and a missing font draw nothing rather than failing" {
+    const gpa = testing.allocator;
+    var f: Fixture = .init(gpa);
+    defer f.deinit();
+
+    const e = try f.world.create();
+    try f.tree.addRoot(&f.world, e);
+    _ = try f.world.add(e, Transform2D{});
+    _ = try f.world.add(e, Label{ .text = "text with no font" });
+    try f.propagate();
+
+    var list: DrawList = .empty;
+    defer list.deinit(gpa);
+    // A build with no font provider must be quiet: the editor and headless
+    // runs both hit this.
+    try list.buildAll(gpa, &f.world, .{}, .init(800, 600), .none, .none);
+    try testing.expectEqual(@as(usize, 0), list.quads.items.len);
+}
+
+test "anchored text ignores the camera and world text does not" {
+    const gpa = testing.allocator;
+    const bytes = (try openTestFont(gpa)) orelse return error.SkipZigTest;
+    defer gpa.free(bytes);
+
+    var font = try text.Font.open(bytes);
+    defer font.close();
+    var atlas: text.Atlas = try .init(gpa, &font, 24, @enumFromInt(9001), 512);
+    defer atlas.deinit();
+    var provider: TestFonts = .{ .atlas = &atlas };
+
+    var f: Fixture = .init(gpa);
+    defer f.deinit();
+
+    const pinned = try f.world.create();
+    try f.tree.addRoot(&f.world, pinned);
+    _ = try f.world.add(pinned, Transform2D{});
+    _ = try f.world.add(pinned, Label{ .text = "HUD", .anchor = .top_left });
+
+    const in_world = try f.world.create();
+    try f.tree.addRoot(&f.world, in_world);
+    _ = try f.world.add(in_world, Transform2D{});
+    _ = try f.world.add(in_world, Label{ .text = "sign", .anchor = .world });
+    try f.propagate();
+
+    const viewport: Vec2 = .init(800, 600);
+    var still: DrawList = .empty;
+    defer still.deinit(gpa);
+    try still.buildAll(gpa, &f.world, .{}, viewport, .none, provider.fonts());
+
+    var scrolled: DrawList = .empty;
+    defer scrolled.deinit(gpa);
+    try scrolled.buildAll(gpa, &f.world, .{ .center = .init(300, 0) }, viewport, .none, provider.fonts());
+
+    // The pinned label's first glyph must not have moved; the world one must.
+    // This is the whole point of an anchor.
+    const pinned_before = firstQuadFor(&still, pinned).?;
+    const pinned_after = firstQuadFor(&scrolled, pinned).?;
+    try testing.expectApproxEqAbs(pinned_before.corners[0].x, pinned_after.corners[0].x, 0.01);
+
+    const world_before = firstQuadFor(&still, in_world).?;
+    const world_after = firstQuadFor(&scrolled, in_world).?;
+    try testing.expectApproxEqAbs(world_before.corners[0].x - 300, world_after.corners[0].x, 0.01);
+}
+
+fn firstQuadFor(list: *const DrawList, e: Entity) ?Quad {
+    for (list.quads.items) |quad| {
+        if (quad.entity == e) return quad;
+    }
+    return null;
+}
+
+test "alignment moves the text relative to the node" {
+    const gpa = testing.allocator;
+    const bytes = (try openTestFont(gpa)) orelse return error.SkipZigTest;
+    defer gpa.free(bytes);
+
+    var font = try text.Font.open(bytes);
+    defer font.close();
+    var atlas: text.Atlas = try .init(gpa, &font, 24, @enumFromInt(9001), 512);
+    defer atlas.deinit();
+    var provider: TestFonts = .{ .atlas = &atlas };
+
+    var starts: [3]f32 = undefined;
+    for ([_]Align{ .left, .centre, .right }, 0..) |alignment, i| {
+        var f: Fixture = .init(gpa);
+        defer f.deinit();
+
+        const e = try f.world.create();
+        try f.tree.addRoot(&f.world, e);
+        _ = try f.world.add(e, Transform2D{ .position = .init(400, 100) });
+        _ = try f.world.add(e, Label{ .text = "Score", .anchor = .top_left, .alignment = alignment });
+        try f.propagate();
+
+        var list: DrawList = .empty;
+        defer list.deinit(gpa);
+        try list.buildAll(gpa, &f.world, .{}, .init(800, 600), .none, provider.fonts());
+        starts[i] = firstQuadFor(&list, e).?.corners[0].x;
+    }
+
+    // Left starts at the node, centre before it, right further before still.
+    try testing.expect(starts[1] < starts[0]);
+    try testing.expect(starts[2] < starts[1]);
+}
+
+test "text off the edge of the screen is culled" {
+    const gpa = testing.allocator;
+    const bytes = (try openTestFont(gpa)) orelse return error.SkipZigTest;
+    defer gpa.free(bytes);
+
+    var font = try text.Font.open(bytes);
+    defer font.close();
+    var atlas: text.Atlas = try .init(gpa, &font, 24, @enumFromInt(9001), 512);
+    defer atlas.deinit();
+    var provider: TestFonts = .{ .atlas = &atlas };
+
+    var f: Fixture = .init(gpa);
+    defer f.deinit();
+
+    const e = try f.world.create();
+    try f.tree.addRoot(&f.world, e);
+    _ = try f.world.add(e, Transform2D{ .position = .init(-5000, 0) });
+    _ = try f.world.add(e, Label{ .text = "far away", .anchor = .top_left });
+    try f.propagate();
+
+    var list: DrawList = .empty;
+    defer list.deinit(gpa);
+    try list.buildAll(gpa, &f.world, .{}, .init(800, 600), .none, provider.fonts());
+
+    try testing.expectEqual(@as(usize, 0), list.quads.items.len);
+    try testing.expect(list.culled > 0);
 }

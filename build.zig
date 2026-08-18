@@ -72,6 +72,15 @@ pub fn build(b: *std.Build) void {
         .flags = &.{"-std=c99"},
     });
     mod.addIncludePath(b.path("src/engine/assets"));
+
+    // stb_truetype, vendored for the same reason and with the same collision
+    // problem: dvui ships its own copy, so this one is static behind prefixed
+    // wrappers.
+    mod.addCSourceFile(.{
+        .file = b.path("src/engine/text/stb_truetype.c"),
+        .flags = &.{"-std=c99"},
+    });
+    mod.addIncludePath(b.path("src/engine/text"));
     mod.link_libc = true;
 
     // Box2D 3.x, compiled from source for the same reason SDL is: exporting to

@@ -558,15 +558,16 @@ pub const Renderer = struct {
 
         try self.staging.ensureTotalCapacity(self.gpa, list.quads.items.len * vertices_per_quad);
 
-        // Corners run around the rectangle, so UVs follow the same order.
-        const corner_uvs = [4]math.Vec2{
-            .{ .x = 0, .y = 0 },
-            .{ .x = 1, .y = 0 },
-            .{ .x = 1, .y = 1 },
-            .{ .x = 0, .y = 1 },
-        };
-
         for (list.quads.items) |quad| {
+            // Corners run around the rectangle, so the UV rect's corners
+            // follow the same order.
+            const corner_uvs = [4]math.Vec2{
+                .{ .x = quad.uv.min.x, .y = quad.uv.min.y },
+                .{ .x = quad.uv.max.x, .y = quad.uv.min.y },
+                .{ .x = quad.uv.max.x, .y = quad.uv.max.y },
+                .{ .x = quad.uv.min.x, .y = quad.uv.max.y },
+            };
+
             var ndc: [4]Vertex = undefined;
             for (quad.corners, 0..) |corner, i| {
                 ndc[i] = .{
@@ -678,6 +679,34 @@ pub const Renderer = struct {
         try self.sizes.put(self.gpa, id, .{
             .x = @floatFromInt(decoded.width),
             .y = @floatFromInt(decoded.height),
+        });
+    }
+
+    /// Uploads raw RGBA under `id`, replacing whatever was there.
+    ///
+    /// Separate from `loadTexture`, which decodes a file. A glyph atlas is
+    /// generated rather than loaded, and it changes as new glyphs appear, so
+    /// it needs a way in that neither decodes nor refuses to overwrite.
+    pub fn uploadTexture(
+        self: *Renderer,
+        id: AssetId,
+        width: u16,
+        height: u16,
+        pixels: []const u8,
+    ) !void {
+        if (id == .none) return;
+
+        const texture = try self.uploadPixels(width, height, pixels);
+        // Replaced only once the new one exists, so a failed upload leaves the
+        // old texture in place rather than a hole.
+        const previous = self.textures.fetchPut(self.gpa, id, texture) catch |err| {
+            c.SDL_ReleaseGPUTexture(self.device, texture);
+            return err;
+        };
+        if (previous) |old| c.SDL_ReleaseGPUTexture(self.device, old.value);
+        try self.sizes.put(self.gpa, id, .{
+            .x = @floatFromInt(width),
+            .y = @floatFromInt(height),
         });
     }
 

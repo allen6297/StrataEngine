@@ -860,7 +860,7 @@ fn viewportPanel(ed: *Editor) Allocator.Error!void {
         };
         if (quad.texture != .none) {
             if (ed.image(quad.texture)) |img| {
-                texturedQuad(quad.corners, rect, scale, color, img);
+                texturedQuad(quad.corners, rect, scale, color, img, quad.uv);
                 continue;
             }
         }
@@ -897,6 +897,7 @@ fn texturedQuad(
     scale: f32,
     color: dvui.Color,
     img: *const assets.image.Image,
+    uv: render.Bounds,
 ) void {
     // Nearest, to match the runtime's sampler: pixel art scaled up should stay
     // crisp in the editor and in the game alike.
@@ -917,12 +918,17 @@ fn texturedQuad(
 
     // Corner order is top-left, top-right, bottom-right, bottom-left, which is
     // also the UV order.
-    const uvs = [4][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 1, 1 }, .{ 0, 1 } };
-    for (corners, uvs) |corner, uv| {
+    const uvs = [4][2]f32{
+        .{ uv.min.x, uv.min.y },
+        .{ uv.max.x, uv.min.y },
+        .{ uv.max.x, uv.max.y },
+        .{ uv.min.x, uv.max.y },
+    };
+    for (corners, uvs) |corner, corner_uv| {
         builder.appendVertex(.{
             .pos = toScreen(corner, rect, scale),
             .col = .fromColor(color),
-            .uv = uv,
+            .uv = corner_uv,
         });
     }
     builder.appendTriangles(&.{ 0, 1, 2, 0, 2, 3 });

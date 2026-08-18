@@ -30,6 +30,92 @@ const Options = struct {
     log_contacts: bool = false,
 };
 
+/// Owns the fonts and their atlases, one atlas per pixel size.
+///
+/// Sizes are discovered from the scene rather than configured: a label asks
+/// for 24px and gets an atlas at 24px, built on first use. Rounding to whole
+/// pixels keeps a scene that animates a size from building an atlas per frame.
+const FontCache = struct {
+    const Entry = struct {
+        size: u16,
+        atlas: strata.text.Atlas,
+        /// Glyph count at the last upload, so an unchanged atlas is not sent
+        /// to the GPU every frame.
+        uploaded: usize = 0,
+    };
+
+    gpa: std.mem.Allocator,
+    font: ?strata.text.Font = null,
+    /// Owned; the font borrows these bytes for its lifetime.
+    bytes: ?[]u8 = null,
+    entries: std.ArrayList(Entry) = .empty,
+    /// The next synthetic texture id to hand an atlas. High so it cannot
+    /// collide with a minted asset id, which is random across the whole range
+    /// but astronomically unlikely to land here.
+    next_id: u64 = 0xffff_ffff_0000_0000,
+
+    fn deinit(self: *FontCache) void {
+        for (self.entries.items) |*entry| entry.atlas.deinit();
+        self.entries.deinit(self.gpa);
+        if (self.font) |*f| f.close();
+        if (self.bytes) |b| self.gpa.free(b);
+    }
+
+    /// Loads the first font that opens. A game ships its own eventually; until
+    /// then the system's is what lets text work at all.
+    fn open(self: *FontCache, io: std.Io) void {
+        const candidates = [_][]const u8{
+            "art/font.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        };
+        for (candidates) |path| {
+            const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, self.gpa, .limited(32 << 20)) catch continue;
+            const font = strata.text.Font.open(bytes) catch {
+                self.gpa.free(bytes);
+                continue;
+            };
+            self.bytes = bytes;
+            self.font = font;
+            return;
+        }
+    }
+
+    fn fonts(self: *FontCache) strata.render.Fonts {
+        return .{ .ctx = self, .atlas = lookup };
+    }
+
+    fn lookup(ctx: ?*anyopaque, size: f32) ?*strata.text.Atlas {
+        const self: *FontCache = @ptrCast(@alignCast(ctx.?));
+        const font = if (self.font) |*f| f else return null;
+
+        const rounded: u16 = @intFromFloat(std.math.clamp(@round(size), 4, 256));
+        for (self.entries.items) |*entry| {
+            if (entry.size == rounded) return &entry.atlas;
+        }
+
+        // Atlas side scales with the glyph size, so large text does not run
+        // out of room and small text does not waste memory.
+        const side: u16 = @max(256, rounded * 16);
+        const atlas = strata.text.Atlas.init(
+            self.gpa,
+            font,
+            @floatFromInt(rounded),
+            @enumFromInt(self.next_id),
+            side,
+        ) catch return null;
+
+        self.entries.append(self.gpa, .{ .size = rounded, .atlas = atlas }) catch {
+            var owned = atlas;
+            owned.deinit();
+            return null;
+        };
+        self.next_id += 1;
+        return &self.entries.items[self.entries.items.len - 1].atlas;
+    }
+};
+
 /// Prints contacts by node name, which is the only form a person can check.
 fn reportContacts(
     out: *std.Io.Writer,
@@ -59,6 +145,27 @@ fn reportContacts(
 fn nameOf(world: *strata.World, e: strata.Entity) []const u8 {
     if (e == .none) return "(gone)";
     return if (world.get(strata.scene.Name, e)) |n| n.text else "(unnamed)";
+}
+
+/// Uploads any atlas whose contents changed since the last frame.
+///
+/// Re-uploaded rather than updated in place: an atlas grows only when new
+/// glyphs appear, which in practice is the first few frames and then never.
+fn uploadAtlases(
+    gpa: std.mem.Allocator,
+    renderer: *strata.render.gpu.Renderer,
+    cache: *FontCache,
+) !void {
+    for (cache.entries.items) |*entry| {
+        const count = entry.atlas.glyphs.count();
+        if (count == entry.uploaded) continue;
+
+        const pixels = try entry.atlas.rgba(gpa);
+        defer gpa.free(pixels);
+
+        renderer.uploadTexture(entry.atlas.texture, entry.atlas.width, entry.atlas.height, pixels) catch continue;
+        entry.uploaded = count;
+    }
 }
 
 fn playingCount(mixer: *const strata.audio.Mixer) usize {
@@ -478,6 +585,10 @@ pub fn main(init: std.process.Init) !void {
     var draw_list_3d: strata.render3d.DrawList3D = .empty;
     defer draw_list_3d.deinit(gpa);
 
+    var font_cache: FontCache = .{ .gpa = gpa };
+    defer font_cache.deinit();
+    font_cache.open(init.io);
+
 
     // Centred on the origin, which is where a scene authored in the editor
     // viewport sits by default.
@@ -533,7 +644,11 @@ pub fn main(init: std.process.Init) !void {
         renderer.setScene3D(&draw_list_3d, view3d);
 
         try loadPendingTextures(gpa, init.io, &renderer, &world, &library, if (mounted) |*p| p else null);
-        try draw_list.buildWith(gpa, &world, view, viewport, renderer.textureSizes());
+        try draw_list.buildAll(gpa, &world, view, viewport, renderer.textureSizes(), font_cache.fonts());
+
+        // After the build, because laying out text is what rasterises the
+        // glyphs an atlas needs to contain before it is uploaded.
+        try uploadAtlases(gpa, &renderer, &font_cache);
 
         const last = options.frames != 0 and frame + 1 >= options.frames;
         const capture: ?[*:0]const u8 = if (last) if (options.screenshot) |p| p.ptr else null else null;

@@ -1,0 +1,33 @@
+[node type="Node2D" name="World"]
+
+[node type="ColorRect" name="Backdrop" parent="."]
+colorrect/size = (520, 140)
+colorrect/color = (0.12, 0.14, 0.2, 1)
+
+[node type="Label" name="WorldText" parent="."]
+transform2d/position = (-230, -40)
+label/text = "World-space text scrolls with the camera"
+label/size = 22
+label/color = (0.85, 0.9, 1, 1)
+
+[node type="Label" name="Score" parent="."]
+transform2d/position = (16, 12)
+label/text = "SCORE 1200"
+label/size = 34
+label/anchor = "top_left"
+label/color = (1, 0.85, 0.35, 1)
+
+[node type="Label" name="Corner" parent="."]
+transform2d/position = (-16, -46)
+label/text = "bottom right, anchored"
+label/size = 20
+label/anchor = "bottom_right"
+label/alignment = "right"
+label/color = (0.6, 0.95, 0.7, 1)
+
+[node type="Label" name="Middle" parent="."]
+transform2d/position = (0, 120)
+label/text = "centred — UTF-8: café, naïve, £5 — 漢字 (font has no CJK)"
+label/size = 26
+label/anchor = "centre"
+label/alignment = "centre"
