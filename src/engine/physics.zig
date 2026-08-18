@@ -103,6 +103,39 @@ fn unpackBody(packed_id: u64) c.b2BodyId {
     };
 }
 
+/// Two things started or stopped touching.
+///
+/// Reported per frame rather than per tick: a frame may run several ticks, and
+/// gameplay wants "did I hit anything this frame", not one answer per solver
+/// substep.
+pub const Contact = struct {
+    a: Entity,
+    b: Entity,
+    /// An overlap with a sensor rather than a solid collision. `a` is the
+    /// sensor; without this the two are indistinguishable, and a trigger
+    /// volume would read as a wall.
+    sensor: bool = false,
+};
+
+/// Box2D holds a void pointer per body; the entity goes in it, offset by one
+/// so that `Entity.none` — which is `maxInt(u64)` — lands on null rather than
+/// on a valid-looking handle. A real entity is never `maxInt`, so the offset
+/// never collides.
+fn toUserData(e: Entity) ?*anyopaque {
+    return @ptrFromInt(@intFromEnum(e) +% 1);
+}
+
+fn fromUserData(ptr: ?*anyopaque) Entity {
+    const raw = @intFromPtr(ptr);
+    if (raw == 0) return .none;
+    return @enumFromInt(raw -% 1);
+}
+
+fn entityOfShape(shape: c.b2ShapeId) Entity {
+    if (!c.b2Shape_IsValid(shape)) return .none;
+    return fromUserData(c.b2Body_GetUserData(c.b2Shape_GetBody(shape)));
+}
+
 pub const Settings = struct {
     gravity: Vec2 = .init(0, 980),
     /// Scene units per physics metre. Scenes are authored in pixels, so the
@@ -116,6 +149,11 @@ pub const Settings = struct {
 pub const Server2D = struct {
     world: c.b2WorldId,
     settings: Settings,
+    /// Contacts that began and ended during the current frame. Cleared by
+    /// `beginFrame`, appended to by every tick within it.
+    began: std.ArrayList(Contact) = .empty,
+    ended: std.ArrayList(Contact) = .empty,
+    gpa: ?Allocator = null,
 
     pub fn init(settings: Settings) Server2D {
         var def = c.b2DefaultWorldDef();
@@ -128,9 +166,25 @@ pub const Server2D = struct {
         return .{ .world = c.b2CreateWorld(&def), .settings = settings };
     }
 
+    /// Enables contact reporting. Without an allocator the server still
+    /// simulates; it just has nowhere to put events, so it collects none.
+    pub fn collectContacts(self: *Server2D, gpa: Allocator) void {
+        self.gpa = gpa;
+    }
+
     pub fn deinit(self: *Server2D) void {
+        if (self.gpa) |gpa| {
+            self.began.deinit(gpa);
+            self.ended.deinit(gpa);
+        }
         c.b2DestroyWorld(self.world);
         self.* = undefined;
+    }
+
+    /// Discards last frame's contacts. Call once per frame, before any ticks.
+    pub fn beginFrame(self: *Server2D) void {
+        self.began.clearRetainingCapacity();
+        self.ended.clearRetainingCapacity();
     }
 
     fn toMetres(self: *const Server2D, v: Vec2) c.b2Vec2 {
@@ -174,6 +228,8 @@ pub const Server2D = struct {
             def.fixedRotation = body.fixed_rotation;
 
             const id = c.b2CreateBody(self.world, &def);
+            // So a contact event can name the entity rather than a shape.
+            c.b2Body_SetUserData(id, toUserData(e));
             body.handle = packBody(id);
 
             self.attachShapes(world, e, id);
@@ -206,6 +262,14 @@ pub const Server2D = struct {
         def.material.friction = shape.friction;
         def.material.restitution = shape.restitution;
         def.isSensor = shape.is_sensor;
+        // On by default rather than opt-in per shape. Box2D only reports a
+        // sensor overlap when both the sensor and the visitor have it enabled,
+        // so an opt-in flag is one nobody sets on the right side and triggers
+        // silently never fire. Buffering costs something for a world with many
+        // touching pairs; correctness first, and a switch later if it shows up
+        // in a profile.
+        def.enableContactEvents = true;
+        def.enableSensorEvents = true;
 
         const centre = self.toMetres(offset);
         switch (shape.kind) {
@@ -235,6 +299,7 @@ pub const Server2D = struct {
     /// transform applied twice.
     pub fn step(self: *Server2D, world: *World, dt: f32) void {
         c.b2World_Step(self.world, dt, self.settings.substeps);
+        self.drainEvents();
 
         const pool = world.pool(RigidBody2D) orelse return;
         for (pool.entities(), pool.values()) |e, body| {
@@ -256,6 +321,91 @@ pub const Server2D = struct {
             // next propagation sees the result rather than the previous frame.
             transform.world = parent.mul(transform.local());
         }
+    }
+
+    /// Moves this tick's touch events into the frame's lists.
+    ///
+    /// Box2D's arrays are only valid until the next step, so they are copied
+    /// rather than referenced — and copied as entities, since a shape id means
+    /// nothing to the rest of the engine.
+    fn drainEvents(self: *Server2D) void {
+        const gpa = self.gpa orelse return;
+
+        const contacts = c.b2World_GetContactEvents(self.world);
+        for (0..@intCast(contacts.beginCount)) |i| {
+            const ev = contacts.beginEvents[i];
+            self.began.append(gpa, .{
+                .a = entityOfShape(ev.shapeIdA),
+                .b = entityOfShape(ev.shapeIdB),
+            }) catch return;
+        }
+        for (0..@intCast(contacts.endCount)) |i| {
+            const ev = contacts.endEvents[i];
+            self.ended.append(gpa, .{
+                .a = entityOfShape(ev.shapeIdA),
+                .b = entityOfShape(ev.shapeIdB),
+            }) catch return;
+        }
+
+        const sensors = c.b2World_GetSensorEvents(self.world);
+        for (0..@intCast(sensors.beginCount)) |i| {
+            const ev = sensors.beginEvents[i];
+            self.began.append(gpa, .{
+                .a = entityOfShape(ev.sensorShapeId),
+                .b = entityOfShape(ev.visitorShapeId),
+                .sensor = true,
+            }) catch return;
+        }
+        for (0..@intCast(sensors.endCount)) |i| {
+            const ev = sensors.endEvents[i];
+            self.ended.append(gpa, .{
+                .a = entityOfShape(ev.sensorShapeId),
+                .b = entityOfShape(ev.visitorShapeId),
+                .sensor = true,
+            }) catch return;
+        }
+    }
+
+    /// Whether the body is resting on something.
+    ///
+    /// Judged from current contact normals rather than from begin events,
+    /// because standing still produces no events — an event-only answer says
+    /// "not on the floor" for every frame after the one you landed on.
+    ///
+    /// A downward ray would be the other way to ask, and is worse here: it
+    /// misses a body standing on the edge of a platform, and it needs a length
+    /// that depends on the shape's size.
+    pub fn isOnFloor(self: *const Server2D, body: *const RigidBody2D) bool {
+        _ = self;
+        if (body.handle == 0) return false;
+        const id = unpackBody(body.handle);
+
+        var contacts: [16]c.b2ContactData = undefined;
+        const count = c.b2Body_GetContactData(id, &contacts, contacts.len);
+
+        for (contacts[0..@intCast(count)]) |contact| {
+            if (contact.manifold.pointCount == 0) continue;
+
+            // The manifold normal runs from shape A to shape B. Ground is at
+            // greater y, so being A means a floor is +y and being B means it
+            // is -y. Not a magic sign: it is which side of the pair we are on.
+            const normal = contact.manifold.normal;
+            const mine = c.b2Shape_GetBody(contact.shapeIdA);
+            const toward_ground = if (c.B2_ID_EQUALS(mine, id)) normal.y else -normal.y;
+
+            // Mostly downward rather than exactly: a slope still counts as
+            // floor, a wall does not.
+            if (toward_ground > 0.7) return true;
+        }
+        return false;
+    }
+
+    /// Whether `e` began touching anything this frame.
+    pub fn touchedThisFrame(self: *const Server2D, e: Entity) bool {
+        for (self.began.items) |contact| {
+            if (contact.a == e or contact.b == e) return true;
+        }
+        return false;
     }
 
     /// The world transform a body's position is relative to, or identity when
@@ -316,12 +466,14 @@ const Fixture = struct {
     server: Server2D,
 
     fn init(gpa: Allocator, settings: Settings) Fixture {
-        return .{
+        var self: Fixture = .{
             .gpa = gpa,
             .world = .init(gpa),
             .tree = .empty,
             .server = .init(settings),
         };
+        self.server.collectContacts(gpa);
+        return self;
     }
 
     fn deinit(self: *Fixture, gpa: Allocator) void {
@@ -351,6 +503,7 @@ const Fixture = struct {
     fn run(self: *Fixture, seconds: f32) void {
         self.settle();
         self.server.sync(&self.world);
+        self.server.beginFrame();
         var t: f32 = 0;
         while (t < seconds) : (t += 1.0 / 60.0) self.server.step(&self.world, 1.0 / 60.0);
     }
@@ -674,4 +827,161 @@ test "a sensor detects without resisting" {
 
     // Straight through: a trigger volume that stopped things would be a wall.
     try testing.expect(fixture.world.get(Transform2D, falling).?.position.y > 500);
+}
+
+test "a collision reports both entities" {
+    const gpa = testing.allocator;
+    var fixture: Fixture = .init(gpa, .{});
+    defer fixture.deinit(gpa);
+
+    const falling = try fixture.body(.init(0, 0), .{}, .{ .size = .init(32, 32) });
+    const floor = try fixture.body(.init(0, 400), .{ .body_type = .static }, .{ .size = .init(1000, 40) });
+
+    fixture.run(2);
+
+    // Naming entities rather than shapes is the whole point: a shape id means
+    // nothing to gameplay code.
+    var found = false;
+    for (fixture.server.began.items) |contact| {
+        if ((contact.a == falling and contact.b == floor) or
+            (contact.a == floor and contact.b == falling))
+        {
+            try testing.expect(!contact.sensor);
+            found = true;
+        }
+    }
+    try testing.expect(found);
+    try testing.expect(fixture.server.touchedThisFrame(falling));
+}
+
+test "a sensor overlap is reported and marked as one" {
+    const gpa = testing.allocator;
+    var fixture: Fixture = .init(gpa, .{});
+    defer fixture.deinit(gpa);
+
+    const falling = try fixture.body(.init(0, 0), .{}, .{ .size = .init(32, 32) });
+    const trigger = try fixture.body(.init(0, 300), .{ .body_type = .static }, .{
+        .size = .init(1000, 40),
+        .is_sensor = true,
+    });
+
+    fixture.run(2);
+
+    // A trigger that cannot be detected is not a trigger. This is the test the
+    // is_sensor flag was missing when it was added.
+    var overlaps: usize = 0;
+    for (fixture.server.began.items) |contact| {
+        if (!contact.sensor) continue;
+        // The sensor is always `a`, so which one is the trigger is not a guess.
+        try testing.expectEqual(trigger, contact.a);
+        try testing.expectEqual(falling, contact.b);
+        overlaps += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), overlaps);
+
+    // And it passed through, so the overlap really was a sensor.
+    try testing.expect(fixture.world.get(Transform2D, falling).?.position.y > 500);
+}
+
+test "leaving a sensor reports an end" {
+    const gpa = testing.allocator;
+    var fixture: Fixture = .init(gpa, .{});
+    defer fixture.deinit(gpa);
+
+    _ = try fixture.body(.init(0, 0), .{}, .{ .size = .init(32, 32) });
+    _ = try fixture.body(.init(0, 300), .{ .body_type = .static }, .{
+        .size = .init(40, 40),
+        .is_sensor = true,
+    });
+
+    // Long enough to fall in and out again — "still inside" and "left" are
+    // different questions and a game needs both.
+    fixture.run(3);
+
+    var ends: usize = 0;
+    for (fixture.server.ended.items) |contact| {
+        if (contact.sensor) ends += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), ends);
+}
+
+test "contacts are per frame, not cumulative" {
+    const gpa = testing.allocator;
+    var fixture: Fixture = .init(gpa, .{});
+    defer fixture.deinit(gpa);
+
+    _ = try fixture.body(.init(0, 0), .{}, .{ .size = .init(32, 32) });
+    _ = try fixture.body(.init(0, 400), .{ .body_type = .static }, .{ .size = .init(1000, 40) });
+
+    fixture.run(2);
+    try testing.expect(fixture.server.began.items.len > 0);
+
+    // A frame in which nothing new happened reports nothing, or "did I just
+    // land" would stay true forever.
+    fixture.server.beginFrame();
+    fixture.server.step(&fixture.world, 1.0 / 60.0);
+    try testing.expectEqual(@as(usize, 0), fixture.server.began.items.len);
+}
+
+test "a server with no allocator simulates but collects nothing" {
+    const gpa = testing.allocator;
+    var world: World = .init(gpa);
+    defer world.deinit();
+    var tree: scene.Hierarchy = .empty;
+    defer tree.deinit(gpa);
+
+    // Contact collection is opt-in, so a headless tool that only wants
+    // positions does not pay for event buffering it will never read.
+    var server: Server2D = .init(.{});
+    defer server.deinit();
+
+    const e = try world.create();
+    try tree.addRoot(&world, e);
+    _ = try world.add(e, Transform2D{});
+    _ = try world.add(e, RigidBody2D{});
+    _ = try world.add(e, CollisionShape2D{ .size = .init(32, 32) });
+
+    try tree.refresh(&world, gpa);
+    scene.propagate2D(&tree, &world);
+    server.sync(&world);
+    for (0..60) |_| server.step(&world, 1.0 / 60.0);
+
+    try testing.expect(world.get(Transform2D, e).?.position.y > 100);
+    try testing.expectEqual(@as(usize, 0), server.began.items.len);
+}
+
+test "on-floor is true while resting and false in the air" {
+    const gpa = testing.allocator;
+    var fixture: Fixture = .init(gpa, .{});
+    defer fixture.deinit(gpa);
+
+    const walker = try fixture.body(.init(0, 0), .{ .fixed_rotation = true }, .{ .size = .init(32, 32) });
+    _ = try fixture.body(.init(0, 400), .{ .body_type = .static }, .{ .size = .init(1000, 40) });
+
+    // Mid-fall: nothing under it yet.
+    fixture.run(0.2);
+    try testing.expect(!fixture.server.isOnFloor(fixture.world.get(RigidBody2D, walker).?));
+
+    // Landed and settled. Standing still produces no contact events at all,
+    // so this is exactly the case an event-driven answer gets wrong.
+    fixture.run(3);
+    try testing.expect(fixture.server.isOnFloor(fixture.world.get(RigidBody2D, walker).?));
+}
+
+test "a wall is not a floor" {
+    const gpa = testing.allocator;
+    var fixture: Fixture = .init(gpa, .{ .gravity = .init(600, 0) });
+    defer fixture.deinit(gpa);
+
+    // Gravity pulls sideways, so the body ends up pressed against a vertical
+    // surface. Touching is not standing, and a character that could jump off
+    // a wall it happened to brush would be a bug.
+    const slider = try fixture.body(.init(0, 0), .{ .fixed_rotation = true }, .{ .size = .init(32, 32) });
+    _ = try fixture.body(.init(300, 0), .{ .body_type = .static }, .{ .size = .init(40, 1000) });
+
+    fixture.run(3);
+
+    try testing.expect(fixture.server.touchedThisFrame(slider) or
+        fixture.world.get(Transform2D, slider).?.position.x > 200);
+    try testing.expect(!fixture.server.isOnFloor(fixture.world.get(RigidBody2D, slider).?));
 }

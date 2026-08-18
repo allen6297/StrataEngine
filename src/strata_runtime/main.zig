@@ -25,7 +25,41 @@ const Options = struct {
     /// Write the last frame to this path as a BMP. The runtime has no dvui, so
     /// this goes through GPU readback rather than dvui.Picture.
     screenshot: ?[:0]const u8 = null,
+    /// Print every contact that begins. Verifying a sensor by looking at a
+    /// screenshot is not verifying it.
+    log_contacts: bool = false,
 };
+
+/// Prints contacts by node name, which is the only form a person can check.
+fn reportContacts(
+    out: *std.Io.Writer,
+    world: *strata.World,
+    server: *strata.physics.Server2D,
+    frame: u32,
+) !void {
+    for (server.began.items) |contact| {
+        try out.print("frame {d}: {s} {s} {s}\n", .{
+            frame,
+            nameOf(world, contact.a),
+            if (contact.sensor) "entered" else "hit",
+            nameOf(world, contact.b),
+        });
+    }
+    for (server.ended.items) |contact| {
+        if (!contact.sensor) continue;
+        try out.print("frame {d}: {s} left {s}\n", .{
+            frame,
+            nameOf(world, contact.b),
+            nameOf(world, contact.a),
+        });
+    }
+    try out.flush();
+}
+
+fn nameOf(world: *strata.World, e: strata.Entity) []const u8 {
+    if (e == .none) return "(gone)";
+    return if (world.get(strata.scene.Name, e)) |n| n.text else "(unnamed)";
+}
 
 /// Uploads any texture a sprite references that the renderer has not seen.
 ///
@@ -90,6 +124,35 @@ const ScriptSources = struct {
     }
 };
 
+/// Holds named actions down over a frame range, so a scene can be driven
+/// without a person at the keyboard.
+///
+/// Plugged in through `input.Keyboard`, which is the same seam the tests use.
+/// Verifying a character controller by hand is not verification.
+const ScriptedKeyboard = struct {
+    const Hold = struct {
+        key: []const u8,
+        from: u32,
+        to: u32,
+    };
+
+    holds: []const Hold,
+    frame: u32 = 0,
+
+    fn keyboard(self: *ScriptedKeyboard) strata.input.Keyboard {
+        return .{ .ctx = self, .isDown = isDown };
+    }
+
+    fn isDown(ctx: ?*anyopaque, key: [:0]const u8) bool {
+        const self: *ScriptedKeyboard = @ptrCast(@alignCast(ctx.?));
+        for (self.holds) |hold| {
+            if (!std.mem.eql(u8, hold.key, key)) continue;
+            if (self.frame >= hold.from and self.frame < hold.to) return true;
+        }
+        return false;
+    }
+};
+
 /// Serves instanced scenes from the mounted pack, falling back to the working
 /// directory. Same split as scripts, for the same reason: a dev run and a
 /// shipped game must resolve the same names.
@@ -122,6 +185,8 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(gpa);
 
     var options: Options = .{};
+    var holds: std.ArrayList(ScriptedKeyboard.Hold) = .empty;
+    defer holds.deinit(gpa);
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -129,6 +194,21 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
             if (i == args.len) return error.MissingFrameCount;
             options.frames = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--hold")) {
+            // key:from:to — the key SDL's name for it, the range in frames.
+            i += 1;
+            if (i == args.len) return error.MissingHold;
+            var parts = std.mem.splitScalar(u8, args[i], ':');
+            const key = parts.next() orelse return error.BadHold;
+            const from = parts.next() orelse return error.BadHold;
+            const to = parts.next() orelse return error.BadHold;
+            try holds.append(gpa, .{
+                .key = key,
+                .from = try std.fmt.parseInt(u32, from, 10),
+                .to = try std.fmt.parseInt(u32, to, 10),
+            });
+        } else if (std.mem.eql(u8, arg, "--log-contacts")) {
+            options.log_contacts = true;
         } else if (std.mem.eql(u8, arg, "--headless")) {
             options.headless = true;
         } else if (std.mem.eql(u8, arg, "--width")) {
@@ -252,7 +332,15 @@ pub fn main(init: std.process.Init) !void {
     // to step. The editor is the one that deliberately does not.
     var physics: strata.physics.Server2D = .init(.{});
     defer physics.deinit();
+    physics.collectContacts(gpa);
     var clock: strata.app.Clock = .{};
+
+    // Named actions, so a scene responds to "jump" rather than to a keycode.
+    var actions: strata.input.Map = try .withDefaults(gpa);
+    defer actions.deinit();
+
+    var scripted: ScriptedKeyboard = .{ .holds = holds.items };
+    if (holds.items.len != 0) actions.keyboard = scripted.keyboard();
 
     var stage: strata.app.Stage = .{
         .world = &world,
@@ -269,8 +357,15 @@ pub fn main(init: std.process.Init) !void {
             // A fixed interval rather than a measured one: headless runs are
             // for determinism, and there is no display to keep up with.
             stage.dt = 1.0 / 60.0;
+            // With no scripted input there is no keyboard headlessly, so
+            // actions poll to nothing and the character stands still. Physics
+            // still runs, which is what a headless frame is for.
+            scripted.frame = frame;
+            actions.poll();
+            strata.character.step(&world, &physics, &actions, stage.dt);
             scripts.step(stage.dt);
             try strata.app.step(stage);
+            if (options.log_contacts) try reportContacts(stdout, &world, &physics, frame);
         }
         try stdout.print("strata_runtime: {d} headless frames, {d} nodes, {s}, scripting: {s}\n", .{
             frame,
@@ -328,15 +423,23 @@ pub fn main(init: std.process.Init) !void {
         // recomputed — a script that moves a node this frame is drawn there
         // this frame.
         stage.dt = input.dt;
+        scripted.frame = frame;
+        actions.poll();
+        strata.character.step(&world, &physics, &actions, input.dt);
         scripts.step(input.dt);
         try strata.app.step(stage);
+        if (options.log_contacts) try reportContacts(stdout, &world, &physics, frame);
 
         const viewport: strata.math.Vec2 = .{
             .x = @floatFromInt(input.width),
             .y = @floatFromInt(input.height),
         };
+        // A scene with a Camera2D node says where to look; one without keeps
+        // the default view, so a scene is never invisible for want of a camera.
+        const view = strata.render.activeCamera(&world) orelse camera;
+
         try loadPendingTextures(gpa, init.io, &renderer, &world, &library, if (mounted) |*p| p else null);
-        try draw_list.buildWith(gpa, &world, camera, viewport, renderer.textureSizes());
+        try draw_list.buildWith(gpa, &world, view, viewport, renderer.textureSizes());
 
         const last = options.frames != 0 and frame + 1 >= options.frames;
         const capture: ?[*:0]const u8 = if (last) if (options.screenshot) |p| p.ptr else null else null;

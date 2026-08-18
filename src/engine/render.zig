@@ -125,6 +125,44 @@ pub const Camera2D = struct {
     pub const max_zoom = 64;
 };
 
+/// A camera that lives in the scene.
+///
+/// Separate from `Camera2D`, which is the maths. This is the component that
+/// says "the view follows this node", and `activeCamera` turns it plus the
+/// node's world transform into a `Camera2D`. Keeping the two apart means the
+/// editor can look wherever it likes without a camera node existing, and a
+/// game can move its camera by moving a node — including parenting it to the
+/// player, which is the usual way to make one follow.
+pub const Camera2DNode = struct {
+    pub const component_name = "camera2d";
+
+    /// Only one camera can be looking at a time. When several are marked
+    /// current the first in the pool wins, which is arbitrary but stable.
+    current: bool = true,
+    zoom: f32 = 1,
+    /// Shifts the view without moving the node, for a camera that should lead
+    /// the player rather than centre on them.
+    offset: Vec2 = .{},
+};
+
+/// The camera the scene says to look through, or null when it has none.
+///
+/// Reads the node's world transform, so a camera parented to a moving node
+/// follows it with no code in between.
+pub fn activeCamera(world: *const World) ?Camera2D {
+    const pool = world.pool(Camera2DNode) orelse return null;
+
+    for (pool.entities(), pool.values()) |e, cam| {
+        if (!cam.current) continue;
+        const transform = world.get(scene.Transform2D, e) orelse continue;
+        return .{
+            .center = transform.world.origin.add(cam.offset),
+            .zoom = cam.zoom,
+        };
+    }
+    return null;
+}
+
 /// Answers "how big is this texture", so a sprite that did not specify a size
 /// can use the image's own. Supplied by whoever owns the loaded textures.
 pub const TextureSizes = struct {

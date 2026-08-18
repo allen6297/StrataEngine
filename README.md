@@ -493,6 +493,71 @@ Physics sits between two propagations because it reads world transforms
 and writes local ones. The second only runs when a server is present and
 actually ticked, so a world without physics still propagates once.
 
+## | Input
+
+A game asks "is jump held", not "is the space bar held". Actions are named
+and bound to a list of SDL key names, so rebinding, several keys for one
+action, and a gamepad later are all changes to a map rather than to
+gameplay code.
+
+Looked up by name because that is what a script can say. A comptime enum
+would be faster and would rule out typos, but a project could then not add
+an action without rebuilding the engine — the wrong trade for something
+polled a few dozen times a frame.
+
+Held state is read from the keyboard directly; pressed and released are
+derived by comparing against the previous frame. That difference matters:
+a jump applied while the key is merely held re-applies every frame the
+character is grounded, and the jump reads far higher than its number says.
+
+The keyboard is an interface, not a direct SDL call. Tests substitute a
+fake one, and the runtime's `--hold key:from:to` substitutes a scripted one
+so a character can be driven without a person at the keyboard. Verifying a
+controller by hand is not verifying it.
+
+## | Contacts
+
+Physics was write-only until this: bodies moved and nothing could react.
+Box2D buffers begin and end touch events per step, and the entity is
+recovered from the body's user data — offset by one, so `Entity.none`
+(which is `maxInt(u64)`) lands on null rather than on a valid-looking
+handle. Events are reported as entities, because a shape id means nothing
+to the rest of the engine.
+
+Contacts accumulate across a frame's ticks and are cleared at the start of
+the next frame, not per tick: gameplay wants "did I hit anything this
+frame", not one answer per solver substep. A sensor overlap is flagged and
+always reports the sensor first, so a trigger volume is distinguishable
+from a wall — the `is_sensor` flag was unobservable until then.
+
+Contact and sensor reporting is enabled on every shape. Box2D only reports
+a sensor overlap when both the sensor and the visitor have it on, so an
+opt-in flag is one nobody sets on the right side and triggers silently
+never fire. It costs something in a world with many touching pairs.
+
+"Am I on the floor" is a separate question and is answered from *current*
+contact normals rather than from events, because standing still produces
+no events at all — an event-only answer says "not on the floor" every
+frame after the one you landed on. A downward ray is the other way to ask
+and is worse: it misses a body standing on a platform edge, and needs a
+length that depends on the shape.
+
+## | Camera and characters
+
+`Camera2D` is a node. The maths type of the same name stays what it was;
+the component says "the view follows this node", and the active camera is
+built from that node's world transform. Parenting the camera to the player
+is then all a following camera needs. A scene without one keeps the
+default view rather than rendering nothing.
+
+The character controller is a component plus a plain function, not a
+script: it has to work in the default build, which may have no scripting
+at all. It sets horizontal velocity rather than applying force — a force
+gives a character that accelerates like a crate, which is correct and
+awful to play. Coyote time is in from the start because without it a jump
+pressed a frame after leaving a ledge is silently dropped, and the
+controls read as broken rather than strict.
+
 ## | Pack file
 
 One blob holding named entries — scenes and assets now, compiled bytecode

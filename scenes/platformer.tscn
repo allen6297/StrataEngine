@@ -1,0 +1,49 @@
+[node type="Node2D" name="World"]
+
+[node type="RigidBody2D" name="Ground" parent="."]
+transform2d/position = (0, 260)
+rigidbody2d/body_type = "static"
+collisionshape2d/size = (1600, 60)
+
+[node type="ColorRect" name="Art" parent="Ground"]
+colorrect/size = (1600, 60)
+colorrect/color = (0.28, 0.42, 0.3, 1)
+
+[node type="RigidBody2D" name="Ledge" parent="."]
+transform2d/position = (320, 155)
+rigidbody2d/body_type = "static"
+collisionshape2d/size = (240, 30)
+
+[node type="ColorRect" name="Art" parent="Ledge"]
+colorrect/size = (240, 30)
+colorrect/color = (0.45, 0.35, 0.28, 1)
+
+[node type="RigidBody2D" name="Crate" parent="."]
+transform2d/position = (-160, 0)
+collisionshape2d/size = (56, 56)
+
+[node type="ColorRect" name="Art" parent="Crate"]
+colorrect/size = (56, 56)
+colorrect/color = (0.8, 0.55, 0.25, 1)
+
+[node type="RigidBody2D" name="Goal" parent="."]
+transform2d/position = (390, 93)
+rigidbody2d/body_type = "static"
+collisionshape2d/size = (60, 90)
+collisionshape2d/is_sensor = true
+
+[node type="ColorRect" name="Art" parent="Goal"]
+colorrect/size = (60, 90)
+colorrect/color = (0.9, 0.85, 0.35, 1)
+
+[node type="CharacterBody2D" name="Hero" parent="."]
+transform2d/position = (0, 0)
+rigidbody2d/fixed_rotation = true
+collisionshape2d/size = (40, 64)
+
+[node type="ColorRect" name="Art" parent="Hero"]
+colorrect/size = (40, 64)
+colorrect/color = (0.35, 0.65, 0.95, 1)
+
+[node type="Camera2D" name="View" parent="Hero"]
+camera2d/offset = (0, -40)

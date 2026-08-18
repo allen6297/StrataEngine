@@ -108,6 +108,10 @@ pub fn step(s: Stage) StepError!void {
         // flush just above.
         server.sync(s.world);
 
+        // Contacts accumulate across this frame's ticks and are read after the
+        // step returns, so the reset belongs here rather than in the solver.
+        server.beginFrame();
+
         var clock: Clock = .{};
         const ticker = s.clock orelse &clock;
         const count = ticker.ticks(s.dt);

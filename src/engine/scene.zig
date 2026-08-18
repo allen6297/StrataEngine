@@ -45,9 +45,11 @@ pub const builtin_registry: Registry = .init(
         Transform3D,
         @import("render.zig").ColorRect,
         @import("render.zig").Sprite2D,
+        @import("render.zig").Camera2DNode,
         @import("script.zig").Script,
         @import("physics.zig").RigidBody2D,
         @import("physics.zig").CollisionShape2D,
+        @import("character.zig").CharacterBody2D,
     },
     &.{
         .{ .name = "Node", .components = &.{} },
@@ -55,11 +57,13 @@ pub const builtin_registry: Registry = .init(
         .{ .name = "Node3D", .components = &.{"transform3d"} },
         .{ .name = "ColorRect", .components = &.{ "transform2d", "colorrect" } },
         .{ .name = "Sprite2D", .components = &.{ "transform2d", "sprite2d" } },
+        .{ .name = "Camera2D", .components = &.{ "transform2d", "camera2d" } },
         // Body and shape together, because a body with no extent does nothing
         // and splitting them would make the common case two steps. A compound
         // body adds further shapes as child nodes.
         .{ .name = "RigidBody2D", .components = &.{ "transform2d", "rigidbody2d", "collisionshape2d" } },
         .{ .name = "CollisionShape2D", .components = &.{ "transform2d", "collisionshape2d" } },
+        .{ .name = "CharacterBody2D", .components = &.{ "transform2d", "rigidbody2d", "collisionshape2d", "character2d" } },
     },
 );
 
