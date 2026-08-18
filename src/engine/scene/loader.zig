@@ -19,6 +19,7 @@ const hierarchy = @import("hierarchy.zig");
 const path_mod = @import("path.zig");
 const format = @import("format.zig");
 const registry_mod = @import("registry.zig");
+const instance_mod = @import("instance.zig");
 const value_mod = @import("value.zig");
 
 const Entity = ecs.Entity;
@@ -30,6 +31,7 @@ const PathMap = path_mod.PathMap;
 const Registry = registry_mod.Registry;
 const ComponentInfo = registry_mod.ComponentInfo;
 const Value = value_mod.Value;
+const InstanceOf = instance_mod.InstanceOf;
 
 pub const Diagnostic = format.Diagnostic;
 pub const Error = error{InvalidScene} || Allocator.Error;
@@ -40,8 +42,14 @@ pub const Scene = struct {
     arena: std.heap.ArenaAllocator,
     root: Entity,
     paths: PathMap,
+    /// Arenas belonging to instanced sub-scenes. Their entities are part of
+    /// this scene's tree, and their strings are still borrowed by `Name`
+    /// components, so they live exactly as long as this scene does.
+    nested: std.ArrayList(std.heap.ArenaAllocator) = .empty,
 
     pub fn deinit(self: *Scene, gpa: Allocator) void {
+        for (self.nested.items) |*a| a.deinit();
+        self.nested.deinit(gpa);
         self.paths.deinit(gpa);
         self.arena.deinit();
         self.* = undefined;
@@ -75,6 +83,13 @@ pub const LoadOptions = struct {
     created: ?*std.ArrayList(Entity) = null,
     /// Allocator backing `created`.
     created_gpa: ?Allocator = null,
+    /// Where `instance="..."` is resolved. Defaults to refusing, so a caller
+    /// that has not wired up scene lookup gets a clear error rather than a
+    /// scene that silently loads with holes in it.
+    sources: instance_mod.Sources = .none,
+    /// Scene files currently being loaded, outermost first. A path already on
+    /// the stack is a cycle.
+    stack: []const []const u8 = &.{},
 };
 
 pub fn load(
@@ -107,6 +122,12 @@ pub fn loadWithOptions(
     var pending: std.ArrayList(Pending) = .empty;
     defer pending.deinit(gpa);
 
+    var nested: std.ArrayList(std.heap.ArenaAllocator) = .empty;
+    errdefer {
+        for (nested.items) |*n| n.deinit();
+        nested.deinit(gpa);
+    }
+
     var root: Entity = .none;
 
     for (doc.nodes) |section| {
@@ -131,45 +152,104 @@ pub fn loadWithOptions(
         else
             try a.dupe(u8, ".");
 
-        if (paths.get(node_path) != null) {
+        // An override section deliberately names a path that already exists;
+        // anything else doing so is two siblings with one name.
+        const is_override = section.instance == null and section.type_name.len == 0;
+        if (!is_override and paths.get(node_path) != null) {
             diag.set(section.line, 1, "duplicate node path '{s}'; sibling names must be unique", .{node_path});
             return error.InvalidScene;
         }
 
-        // --- create ------------------------------------------------------
-        const e = try world.create();
-        try tree.addRoot(world, e);
-
-        // The document's own root attaches under options.parent when one was
-        // given, which is how a detached subtree goes back where it came from.
+        // --- create, instance, or find ------------------------------------
+        //
+        // Three kinds of section: one that creates a node outright, one that
+        // instances another scene, and one that only overrides properties on
+        // a node an instance already created.
         const attach_to = if (parent != .none) parent else options.parent;
         const attach_before = if (parent != .none) Entity.none else options.before;
-        if (attach_to != .none) {
-            tree.setParentBefore(world, e, attach_to, attach_before) catch |err| {
-                diag.set(section.line, 1, "cannot attach '{s}': {s}", .{ section.name, @errorName(err) });
+
+        const e = blk: {
+            if (section.instance) |source_path| {
+                const instanced = try loadInstance(gpa, world, tree, reg, section, source_path, .{
+                    .parent = attach_to,
+                    .before = attach_before,
+                    .created = options.created,
+                    .created_gpa = options.created_gpa,
+                    .sources = options.sources,
+                    .stack = options.stack,
+                }, &nested, diag);
+
+                // The instanced scene's own node paths become paths inside
+                // this one, so an override section further down the file can
+                // name a node the instance created.
+                var it = instanced.paths.iterator();
+                while (it.next()) |entry| {
+                    const sub_path = entry.key_ptr.*;
+                    const merged = if (std.mem.eql(u8, sub_path, "."))
+                        node_path
+                    else
+                        try std.fmt.allocPrint(a, "{s}/{s}", .{ node_path, sub_path });
+                    if (!std.mem.eql(u8, merged, node_path)) {
+                        try paths.put(gpa, merged, entry.value_ptr.*);
+                    }
+                }
+                var owned = instanced;
+                owned.paths.deinit(gpa);
+
+                // Renamed to what this scene calls it. The type stays whatever
+                // the instanced scene's root was.
+                const name = world.get(Name, owned.root).?;
+                name.text = try a.dupe(u8, section.name);
+                name.type_name = try a.dupe(u8, name.type_name);
+
+                _ = try world.add(owned.root, InstanceOf{ .source = try a.dupe(u8, source_path) });
+                break :blk owned.root;
+            }
+
+            if (section.type_name.len == 0) {
+                break :blk paths.get(node_path) orelse {
+                    diag.set(section.line, 1, "no node at '{s}' to override; a section with no 'type' must name a node an instance created", .{node_path});
+                    return error.InvalidScene;
+                };
+            }
+
+            const created = try world.create();
+            try tree.addRoot(world, created);
+
+            // The document's own root attaches under options.parent when one
+            // was given, which is how a detached subtree goes back where it
+            // came from.
+            if (attach_to != .none) {
+                tree.setParentBefore(world, created, attach_to, attach_before) catch |err| {
+                    diag.set(section.line, 1, "cannot attach '{s}': {s}", .{ section.name, @errorName(err) });
+                    return error.InvalidScene;
+                };
+            }
+            if (options.created) |list| {
+                try list.append(options.created_gpa.?, created);
+            }
+
+            _ = try world.add(created, Name{
+                .text = try a.dupe(u8, section.name),
+                .type_name = try a.dupe(u8, section.type_name),
+            });
+
+            // --- bundle --------------------------------------------------
+            const node_type = reg.nodeType(section.type_name) orelse {
+                diag.set(section.line, 1, "unknown node type '{s}'", .{section.type_name});
                 return error.InvalidScene;
             };
-        }
-        if (options.created) |list| {
-            try list.append(options.created_gpa.?, e);
-        }
-
-        _ = try world.add(e, Name{
-            .text = try a.dupe(u8, section.name),
-            .type_name = try a.dupe(u8, section.type_name),
-        });
-        try paths.put(gpa, node_path, e);
-        if (root == .none) root = e;
-
-        // --- bundle ------------------------------------------------------
-        const node_type = reg.nodeType(section.type_name) orelse {
-            diag.set(section.line, 1, "unknown node type '{s}'", .{section.type_name});
-            return error.InvalidScene;
+            for (node_type.components) |component_name| {
+                const info = reg.component(component_name).?; // validated at comptime
+                try info.addDefault(world, created);
+            }
+            break :blk created;
         };
-        for (node_type.components) |component_name| {
-            const info = reg.component(component_name).?; // validated at comptime
-            try info.addDefault(world, e);
-        }
+
+        // An override names a node that is already in the map; anything else
+        // is new and claims its path here.
+        if (paths.get(node_path) == null) try paths.put(gpa, node_path, e);
+        if (root == .none) root = e;
 
         // --- properties --------------------------------------------------
         for (section.properties) |prop| {
@@ -231,7 +311,78 @@ pub fn loadWithOptions(
         };
     }
 
-    return .{ .arena = arena, .root = root, .paths = paths };
+    return .{ .arena = arena, .root = root, .paths = paths, .nested = nested };
+}
+
+/// Loads the scene a section instances, and takes ownership of its arena.
+///
+/// Recursive, with the stack of scene files currently open passed down so a
+/// cycle is caught by name rather than by running out of memory.
+fn loadInstance(
+    gpa: Allocator,
+    world: *World,
+    tree: *Hierarchy,
+    reg: Registry,
+    section: format.NodeSection,
+    source_path: []const u8,
+    options: LoadOptions,
+    nested: *std.ArrayList(std.heap.ArenaAllocator),
+    diag: *Diagnostic,
+) Error!Scene {
+    for (options.stack) |open| {
+        if (std.mem.eql(u8, open, source_path)) {
+            diag.set(section.line, 1, "'{s}' instances itself, directly or through another scene", .{source_path});
+            return error.InvalidScene;
+        }
+    }
+    if (options.stack.len >= instance_mod.max_depth) {
+        diag.set(section.line, 1, "instancing nested more than {d} deep at '{s}'", .{ instance_mod.max_depth, source_path });
+        return error.InvalidScene;
+    }
+
+    // Scratch, not the scene arena: the source text is only needed until it
+    // has been parsed, and a provider may have had to allocate to produce it.
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+
+    const text = (try options.sources.read(options.sources.ctx, scratch.allocator(), source_path)) orelse {
+        diag.set(section.line, 1, "cannot find scene '{s}' to instance", .{source_path});
+        return error.InvalidScene;
+    };
+
+    var sub_diag: Diagnostic = .{};
+    var sub_doc = format.parse(gpa, text, &sub_diag) catch {
+        // Reported against the instanced file's own line, with this file's
+        // line as the way in — otherwise the message points at a line number
+        // in a file the reader is not looking at.
+        diag.set(section.line, 1, "'{s}' line {d}: {s}", .{ source_path, sub_diag.line, sub_diag.message() });
+        return error.InvalidScene;
+    };
+    defer sub_doc.deinit();
+
+    var stack = try std.ArrayList([]const u8).initCapacity(gpa, options.stack.len + 1);
+    defer stack.deinit(gpa);
+    stack.appendSliceAssumeCapacity(options.stack);
+    stack.appendAssumeCapacity(source_path);
+
+    var sub_options = options;
+    sub_options.stack = stack.items;
+
+    var loaded = loadWithOptions(gpa, world, tree, reg, &sub_doc, sub_options, &sub_diag) catch |err| {
+        if (err == error.InvalidScene) {
+            diag.set(section.line, 1, "'{s}' line {d}: {s}", .{ source_path, sub_diag.line, sub_diag.message() });
+        }
+        return err;
+    };
+
+    // Everything the sub-scene allocated is still referenced by its entities,
+    // so its arena and any it nested come along.
+    errdefer loaded.deinit(gpa);
+    try nested.append(gpa, loaded.arena);
+    for (loaded.nested.items) |a| try nested.append(gpa, a);
+    loaded.nested.deinit(gpa);
+
+    return loaded;
 }
 
 /// Parses `source` and loads it in one step.
@@ -266,17 +417,43 @@ pub const SaveError = error{UnsaveableScene} || Allocator.Error;
 ///
 /// Only fields that differ from a fresh component are written, so a scene
 /// records what was authored rather than every default in the engine.
+pub const SaveOptions = struct {
+    /// Where an instanced scene is re-read so the saver can write only what
+    /// differs from it. Without one, an instance is written as a header with
+    /// every non-default property under it — correct, just not small.
+    sources: instance_mod.Sources = .none,
+    /// Backs the scratch world used for that comparison.
+    gpa: ?Allocator = null,
+};
+
 pub fn saveDocument(
     gpa: Allocator,
     world: *const World,
     reg: Registry,
     root: Entity,
 ) SaveError!format.Document {
+    return saveDocumentWithOptions(gpa, world, reg, root, .{});
+}
+
+pub fn saveDocumentWithOptions(
+    gpa: Allocator,
+    world: *const World,
+    reg: Registry,
+    root: Entity,
+    options: SaveOptions,
+) SaveError!format.Document {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena.deinit();
 
     var nodes: std.ArrayList(format.NodeSection) = .empty;
-    try appendSection(arena.allocator(), &nodes, world, reg, root, null);
+    var ctx: SaveContext = .{
+        .a = arena.allocator(),
+        .gpa = options.gpa orelse gpa,
+        .world = world,
+        .reg = reg,
+        .sources = options.sources,
+    };
+    try appendSection(&ctx, &nodes, root, null, null);
 
     return .{ .arena = arena, .nodes = nodes.items };
 }
@@ -293,30 +470,158 @@ pub fn save(
     try format.write(&doc, w);
 }
 
-/// Depth-first in sibling order, which is what puts parents before children.
-fn appendSection(
-    a: Allocator,
-    nodes: *std.ArrayList(format.NodeSection),
+pub fn saveWithOptions(
+    gpa: Allocator,
     world: *const World,
     reg: Registry,
+    root: Entity,
+    options: SaveOptions,
+    w: *std.Io.Writer,
+) (SaveError || std.Io.Writer.Error)!void {
+    var doc = try saveDocumentWithOptions(gpa, world, reg, root, options);
+    defer doc.deinit();
+    try format.write(&doc, w);
+}
+
+const SaveContext = struct {
+    a: Allocator,
+    gpa: Allocator,
+    world: *const World,
+    reg: Registry,
+    sources: instance_mod.Sources,
+};
+
+/// A loaded copy of an instanced scene, kept only long enough to compare
+/// against. Its entities live in a throwaway world, so nothing here can
+/// disturb the world being saved.
+const Baseline = struct {
+    world: World,
+    tree: Hierarchy,
+    scene: Scene,
+    gpa: Allocator,
+
+    fn open(ctx: *const SaveContext, source_path: []const u8) ?Baseline {
+        var scratch: std.heap.ArenaAllocator = .init(ctx.gpa);
+        defer scratch.deinit();
+
+        const text = (ctx.sources.read(ctx.sources.ctx, scratch.allocator(), source_path) catch return null) orelse return null;
+
+        var diag: Diagnostic = .{};
+        var doc = format.parse(ctx.gpa, text, &diag) catch return null;
+        defer doc.deinit();
+
+        var self: Baseline = .{
+            .world = .init(ctx.gpa),
+            .tree = .empty,
+            .scene = undefined,
+            .gpa = ctx.gpa,
+        };
+        errdefer {
+            self.tree.deinit(ctx.gpa);
+            self.world.deinit();
+        }
+
+        self.scene = loadWithOptions(
+            ctx.gpa,
+            &self.world,
+            &self.tree,
+            ctx.reg,
+            &doc,
+            .{ .sources = ctx.sources },
+            &diag,
+        ) catch {
+            self.tree.deinit(ctx.gpa);
+            self.world.deinit();
+            return null;
+        };
+        return self;
+    }
+
+    fn deinit(self: *Baseline) void {
+        self.scene.deinit(self.gpa);
+        self.tree.deinit(self.gpa);
+        self.world.deinit();
+    }
+
+    /// The value the instanced scene gives this field at `path`, or null when
+    /// the scene has no such node or no such component on it.
+    fn valueAt(
+        self: *const Baseline,
+        path: []const u8,
+        info: *const ComponentInfo,
+        field_index: usize,
+    ) ?Value {
+        const e = self.scene.find(path) orelse return null;
+        if (!info.has(&self.world, e)) return null;
+        return info.getField(&self.world, e, field_index) catch null;
+    }
+
+    fn has(self: *const Baseline, path: []const u8) bool {
+        return self.scene.find(path) != null;
+    }
+};
+
+/// Depth-first in sibling order, which is what puts parents before children.
+///
+/// `baseline` is the instanced scene the current subtree came from, and
+/// `inner_path` is where this node sits inside it. Both are null outside an
+/// instance, which is the ordinary case and writes every non-default field.
+fn appendSection(
+    ctx: *SaveContext,
+    nodes: *std.ArrayList(format.NodeSection),
     e: Entity,
     parent_path: ?[]const u8,
+    inherited: ?Inherited,
 ) SaveError!void {
-    const name = world.get(Name, e) orelse return error.UnsaveableScene;
+    const name = ctx.world.get(Name, e) orelse return error.UnsaveableScene;
+
+    // A node that instances another scene starts a new baseline; one inside an
+    // instance keeps the enclosing scene's.
+    var opened: ?Baseline = null;
+    defer if (opened) |*b| b.deinit();
+
+    var scope = inherited;
+    var instance_source: ?[]const u8 = null;
+
+    if (ctx.world.get(InstanceOf, e)) |marker| {
+        instance_source = marker.source;
+        opened = Baseline.open(ctx, marker.source);
+        scope = if (opened) |*b| .{ .baseline = b, .path = "." } else null;
+    }
+
+    // Whether the instanced scene already has this node. If it does, its type
+    // is that scene's business and this file only records the differences.
+    const from_instance = instance_source == null and
+        if (scope) |sc| sc.baseline.has(sc.path) else false;
 
     var properties: std.ArrayList(format.Property) = .empty;
-    for (reg.components) |*info| {
-        if (!info.has(world, e)) continue;
+    for (ctx.reg.components) |*info| {
+        if (!info.has(ctx.world, e)) continue;
         for (info.fields, 0..) |field, i| {
-            if (info.isDefault(world, e, i) catch continue) continue;
-
             const v: Value = if (field.kind.isReference()) blk: {
-                const target = info.getEntityField(world, e, i) catch continue;
+                const target = info.getEntityField(ctx.world, e, i) catch continue;
                 if (target == .none) continue;
-                break :blk .{ .path = try absolutePath(a, world, target) };
-            } else info.getField(world, e, i) catch continue;
+                break :blk .{ .path = try absolutePath(ctx.a, ctx.world, target) };
+            } else info.getField(ctx.world, e, i) catch continue;
 
-            try properties.append(a, .{
+            // Inside an instance the baseline replaces the default as what
+            // "unchanged" means: a field the instanced scene set to something
+            // non-default is not an override just for being non-default.
+            if (scope) |sc| {
+                if (sc.baseline.valueAt(sc.path, info, i)) |was| {
+                    if (Value.eql(was, v)) continue;
+                    try properties.append(ctx.a, .{
+                        .component = info.name,
+                        .field = field.name,
+                        .value = v,
+                        .line = 0,
+                    });
+                    continue;
+                }
+            }
+
+            if (info.isDefault(ctx.world, e, i) catch continue) continue;
+            try properties.append(ctx.a, .{
                 .component = info.name,
                 .field = field.name,
                 .value = v,
@@ -325,29 +630,51 @@ fn appendSection(
         }
     }
 
-    try nodes.append(a, .{
-        .type_name = name.type_name,
-        .name = name.text,
-        .parent = parent_path,
-        .line = 0,
-        .properties = properties.items,
-    });
-
     // This node's own root-relative path, for its children to point at.
     const own_path = if (parent_path) |p|
         if (std.mem.eql(u8, p, "."))
-            try a.dupe(u8, name.text)
+            try ctx.a.dupe(u8, name.text)
         else
-            try std.fmt.allocPrint(a, "{s}/{s}", .{ p, name.text })
+            try std.fmt.allocPrint(ctx.a, "{s}/{s}", .{ p, name.text })
     else
-        try a.dupe(u8, ".");
+        try ctx.a.dupe(u8, ".");
 
-    var child = (world.get(Node, e) orelse return error.UnsaveableScene).first_child;
+    // An unchanged node inside an instance needs no section at all; its
+    // children are still walked, because one of them may have changed.
+    const emit = !from_instance or properties.items.len != 0;
+    if (emit) {
+        try nodes.append(ctx.a, .{
+            // No type when the instanced scene already says what this is.
+            .type_name = if (from_instance or instance_source != null) "" else name.type_name,
+            .name = name.text,
+            .parent = parent_path,
+            .instance = instance_source,
+            .line = 0,
+            .properties = properties.items,
+        });
+    }
+
+    var child = (ctx.world.get(Node, e) orelse return error.UnsaveableScene).first_child;
     while (child != .none) {
-        try appendSection(a, nodes, world, reg, child, own_path);
-        child = (world.get(Node, child) orelse return error.UnsaveableScene).next_sibling;
+        const child_name = ctx.world.get(Name, child) orelse return error.UnsaveableScene;
+        const child_scope: ?Inherited = if (scope) |sc| .{
+            .baseline = sc.baseline,
+            .path = if (std.mem.eql(u8, sc.path, "."))
+                try ctx.a.dupe(u8, child_name.text)
+            else
+                try std.fmt.allocPrint(ctx.a, "{s}/{s}", .{ sc.path, child_name.text }),
+        } else null;
+
+        try appendSection(ctx, nodes, child, own_path, child_scope);
+        child = (ctx.world.get(Node, child) orelse return error.UnsaveableScene).next_sibling;
     }
 }
+
+/// Which instanced scene the node being saved came from, and where in it.
+const Inherited = struct {
+    baseline: *const Baseline,
+    path: []const u8,
+};
 
 /// A `/`-anchored path, so a saved reference resolves from anywhere in the
 /// tree rather than depending on where the referring node happens to sit.
@@ -375,9 +702,29 @@ pub fn loadFile(
     sub_path: []const u8,
     diag: *Diagnostic,
 ) FileError!Scene {
+    // Instances resolve against the same directory the scene came from, which
+    // is what makes a path in a scene file mean the same thing wherever the
+    // process happens to have been started.
+    const dir_sources: instance_mod.DirSources = .{ .io = io, .dir = dir };
+    return loadFileWithOptions(gpa, io, world, tree, reg, dir, sub_path, .{
+        .sources = dir_sources.sources(),
+    }, diag);
+}
+
+pub fn loadFileWithOptions(
+    gpa: Allocator,
+    io: std.Io,
+    world: *World,
+    tree: *Hierarchy,
+    reg: Registry,
+    dir: std.Io.Dir,
+    sub_path: []const u8,
+    options: LoadOptions,
+    diag: *Diagnostic,
+) FileError!Scene {
     const source = try dir.readFileAlloc(io, sub_path, gpa, .limited(max_scene_bytes));
     defer gpa.free(source);
-    return loadSource(gpa, world, tree, reg, source, diag);
+    return loadSourceWithOptions(gpa, world, tree, reg, source, options, diag);
 }
 
 pub fn saveFile(
@@ -389,7 +736,20 @@ pub fn saveFile(
     dir: std.Io.Dir,
     sub_path: []const u8,
 ) !void {
-    var doc = try saveDocument(gpa, world, reg, root);
+    return saveFileWithOptions(gpa, io, world, reg, root, dir, sub_path, .{});
+}
+
+pub fn saveFileWithOptions(
+    gpa: Allocator,
+    io: std.Io,
+    world: *const World,
+    reg: Registry,
+    root: Entity,
+    dir: std.Io.Dir,
+    sub_path: []const u8,
+    options: SaveOptions,
+) !void {
+    var doc = try saveDocumentWithOptions(gpa, world, reg, root, options);
     defer doc.deinit();
 
     var file = try dir.createFile(io, sub_path, .{});
@@ -434,6 +794,24 @@ const test_registry: Registry = .init(
     },
 );
 
+/// Scene files by name, for tests that instance without touching a disk.
+const Library = struct {
+    entries: []const struct { []const u8, []const u8 },
+
+    fn sources(self: *const Library) instance_mod.Sources {
+        return .{ .ctx = @constCast(self), .read = read };
+    }
+
+    fn read(ctx: ?*anyopaque, a: Allocator, path: []const u8) Allocator.Error!?[]const u8 {
+        _ = a;
+        const self: *const Library = @ptrCast(@alignCast(ctx.?));
+        for (self.entries) |entry| {
+            if (std.mem.eql(u8, entry[0], path)) return entry[1];
+        }
+        return null;
+    }
+};
+
 const Fixture = struct {
     world: World,
     tree: Hierarchy,
@@ -441,6 +819,69 @@ const Fixture = struct {
 
     fn init(gpa: Allocator) Fixture {
         return .{ .world = .init(gpa), .tree = .empty, .gpa = gpa };
+    }
+
+    /// Loads `source`, resolving any `instance=` against `library`.
+    fn loadWith(self: *Fixture, library: *const Library, source: []const u8) !Scene {
+        var diag: Diagnostic = .{};
+        var doc = format.parse(self.gpa, source, &diag) catch |err| {
+            std.debug.print("parse failed at {d}:{d}: {s}\n", .{ diag.line, diag.column, diag.message() });
+            return err;
+        };
+        defer doc.deinit();
+        return loadWithOptions(
+            self.gpa,
+            &self.world,
+            &self.tree,
+            test_registry,
+            &doc,
+            .{ .sources = library.sources() },
+            &diag,
+        ) catch |err| {
+            std.debug.print("load failed at {d}:{d}: {s}\n", .{ diag.line, diag.column, diag.message() });
+            return err;
+        };
+    }
+
+    /// Round-trips a scene: load with `library`, save, and return the text.
+    fn resave(self: *Fixture, library: *const Library, source: []const u8) ![]u8 {
+        var scene = try self.loadWith(library, source);
+        defer scene.deinit(self.gpa);
+
+        var out: std.Io.Writer.Allocating = .init(self.gpa);
+        errdefer out.deinit();
+        try saveWithOptions(self.gpa, &self.world, test_registry, scene.root, .{
+            .sources = library.sources(),
+        }, &out.writer);
+        return out.toOwnedSlice();
+    }
+
+    /// Loads expecting failure, and checks the message says why.
+    fn expectLoadWithError(self: *Fixture, library: *const Library, source: []const u8, needle: []const u8) !void {
+        var diag: Diagnostic = .{};
+        var doc = try format.parse(self.gpa, source, &diag);
+        defer doc.deinit();
+
+        const result = loadWithOptions(
+            self.gpa,
+            &self.world,
+            &self.tree,
+            test_registry,
+            &doc,
+            .{ .sources = library.sources() },
+            &diag,
+        );
+        if (result) |scene| {
+            var owned = scene;
+            owned.deinit(self.gpa);
+            return error.TestExpectedError;
+        } else |err| {
+            try testing.expectEqual(error.InvalidScene, err);
+            if (std.mem.indexOf(u8, diag.message(), needle) == null) {
+                std.debug.print("message \"{s}\" does not mention \"{s}\"\n", .{ diag.message(), needle });
+                return error.TestUnexpectedResult;
+            }
+        }
     }
 
     fn deinit(self: *Fixture) void {
@@ -883,4 +1324,497 @@ test "a scene loaded into a world propagates transforms" {
 
     const child = scene.find("Child").?;
     try testing.expectEqual(@as(f32, 15), f.world.get(Transform2D, child).?.world.origin.x);
+}
+
+test "an instanced scene becomes a subtree" {
+    var f: Fixture = .init(testing.allocator);
+    defer f.deinit();
+
+    const library: Library = .{ .entries = &.{
+        .{
+            "player.tscn",
+            \\[node type="Sprite2D" name="Player"]
+            \\transform2d/position = (10, 20)
+            \\
+            \\[node type="Node2D" name="Weapon" parent="."]
+            \\transform2d/position = (4, 0)
+            ,
+        },
+    } };
+
+    var scene = try f.loadWith(&library,
+        \\[node type="Node2D" name="World"]
+        \\
+        \\[node name="Hero" parent="." instance="player.tscn"]
+        \\transform2d/rotation = 0.5
+    );
+    defer scene.deinit(testing.allocator);
+
+    const hero = scene.find("Hero").?;
+    // The whole subtree came along, addressable by path inside this scene.
+    const weapon = scene.find("Hero/Weapon").?;
+    try testing.expectEqual(hero, f.world.get(Node, weapon).?.parent);
+    try testing.expectEqual(scene.root, f.world.get(Node, hero).?.parent);
+
+    // Renamed to what this scene calls it, but still the instanced root's type.
+    const name = f.world.get(Name, hero).?;
+    try testing.expectEqualStrings("Hero", name.text);
+    try testing.expectEqualStrings("Sprite2D", name.type_name);
+
+    // The override won, and the fields it did not mention kept the values the
+    // instanced scene gave them.
+    try testing.expectEqual(@as(f32, 0.5), f.world.get(Transform2D, hero).?.rotation);
+    try testing.expectEqual(@as(f32, 10), f.world.get(Transform2D, hero).?.position.x);
+    try testing.expectEqual(@as(f32, 20), f.world.get(Transform2D, hero).?.position.y);
+    try testing.expectEqual(@as(f32, 4), f.world.get(Transform2D, weapon).?.position.x);
+
+    try testing.expectEqualStrings("player.tscn", f.world.get(InstanceOf, hero).?.source);
+    try Hierarchy.checkInvariants(&f.world);
+}
+
+test "a section with no type overrides a node the instance created" {
+    var f: Fixture = .init(testing.allocator);
+    defer f.deinit();
+
+    const library: Library = .{ .entries = &.{
+        .{
+            "player.tscn",
+            \\[node type="Node2D" name="Player"]
+            \\
+            \\[node type="Sprite2D" name="Weapon" parent="."]
+            \\transform2d/position = (4, 0)
+            \\sprite/frame = 3
+            ,
+        },
+    } };
+
+    var scene = try f.loadWith(&library,
+        \\[node type="Node2D" name="World"]
+        \\
+        \\[node name="Hero" parent="." instance="player.tscn"]
+        \\
+        \\[node name="Weapon" parent="Hero"]
+        \\transform2d/position = (99, 0)
+    );
+    defer scene.deinit(testing.allocator);
+
+    const weapon = scene.find("Hero/Weapon").?;
+    // Overridden, and no second node was created alongside it.
+    try testing.expectEqual(@as(f32, 99), f.world.get(Transform2D, weapon).?.position.x);
+    try testing.expectEqual(@as(u16, 3), f.world.get(Sprite, weapon).?.frame);
+    // Exactly one child: the override reused the node rather than adding one.
+    const hero_node = f.world.get(Node, scene.find("Hero").?).?;
+    try testing.expectEqual(weapon, hero_node.first_child);
+    try testing.expectEqual(Entity.none, f.world.get(Node, weapon).?.next_sibling);
+    try Hierarchy.checkInvariants(&f.world);
+}
+
+test "the same scene instanced twice gives two independent subtrees" {
+    var f: Fixture = .init(testing.allocator);
+    defer f.deinit();
+
+    const library: Library = .{ .entries = &.{
+        .{
+            "enemy.tscn",
+            \\[node type="Node2D" name="Enemy"]
+            \\transform2d/position = (1, 1)
+            ,
+        },
+    } };
+
+    var scene = try f.loadWith(&library,
+        \\[node type="Node2D" name="World"]
+        \\
+        \\[node name="A" parent="." instance="enemy.tscn"]
+        \\transform2d/position = (10, 0)
+        \\
+        \\[node name="B" parent="." instance="enemy.tscn"]
+    );
+    defer scene.deinit(testing.allocator);
+
+    const a = scene.find("A").?;
+    const b = scene.find("B").?;
+    try testing.expect(a != b);
+    // Overriding one must not touch the other.
+    try testing.expectEqual(@as(f32, 10), f.world.get(Transform2D, a).?.position.x);
+    try testing.expectEqual(@as(f32, 1), f.world.get(Transform2D, b).?.position.x);
+}
+
+test "instances nest" {
+    var f: Fixture = .init(testing.allocator);
+    defer f.deinit();
+
+    const library: Library = .{ .entries = &.{
+        .{
+            "wheel.tscn",
+            \\[node type="Sprite2D" name="Wheel"]
+            \\sprite/frame = 7
+            ,
+        },
+        .{
+            "car.tscn",
+            \\[node type="Node2D" name="Car"]
+            \\
+            \\[node name="Front" parent="." instance="wheel.tscn"]
+            ,
+        },
+    } };
+
+    var scene = try f.loadWith(&library,
+        \\[node type="Node2D" name="World"]
+        \\
+        \\[node name="Racer" parent="." instance="car.tscn"]
+    );
+    defer scene.deinit(testing.allocator);
+
+    // Paths compose all the way down through both levels.
+    const wheel = scene.find("Racer/Front").?;
+    try testing.expectEqual(@as(u16, 7), f.world.get(Sprite, wheel).?.frame);
+    // Named by the scene that instanced it, typed by the scene it came from.
+    try testing.expectEqualStrings("Front", f.world.get(Name, wheel).?.text);
+    try testing.expectEqualStrings("Sprite2D", f.world.get(Name, wheel).?.type_name);
+    try Hierarchy.checkInvariants(&f.world);
+}
+
+test "a scene that instances itself is rejected rather than looping forever" {
+    var f: Fixture = .init(testing.allocator);
+    defer f.deinit();
+
+    const library: Library = .{ .entries = &.{
+        .{
+            "a.tscn",
+            \\[node type="Node2D" name="A"]
+            \\
+            \\[node name="Inner" parent="." instance="b.tscn"]
+            ,
+        },
+        .{
+            "b.tscn",
+            \\[node type="Node2D" name="B"]
+            \\
+            \\[node name="Inner" parent="." instance="a.tscn"]
+            ,
+        },
+    } };
+
+    // Indirect, which is the case a naive "is this me?" check misses.
+    try f.expectLoadWithError(&library,
+        \\[node type="Node2D" name="World"]
+        \\
+        \\[node name="Loop" parent="." instance="a.tscn"]
+    , "instances itself");
+}
+
+test "instancing a scene that does not exist is reported" {
+    var f: Fixture = .init(testing.allocator);
+    defer f.deinit();
+
+    const library: Library = .{ .entries = &.{} };
+    try f.expectLoadWithError(&library,
+        \\[node type="Node2D" name="World"]
+        \\
+        \\[node name="Ghost" parent="." instance="missing.tscn"]
+    , "cannot find scene");
+}
+
+test "an error inside an instanced scene names that file" {
+    var f: Fixture = .init(testing.allocator);
+    defer f.deinit();
+
+    const library: Library = .{ .entries = &.{
+        .{
+            "broken.tscn",
+            \\[node type="NotAType" name="Oops"]
+            ,
+        },
+    } };
+
+    // Without the file name the line number points into a file the reader is
+    // not looking at, which is worse than no location at all.
+    try f.expectLoadWithError(&library,
+        \\[node type="Node2D" name="World"]
+        \\
+        \\[node name="X" parent="." instance="broken.tscn"]
+    , "broken.tscn");
+}
+
+test "instancing without a source provider is refused, not ignored" {
+    var f: Fixture = .init(testing.allocator);
+    defer f.deinit();
+
+    // The default provider resolves nothing. A caller that forgot to wire
+    // scene lookup up should hear about it rather than get a scene with a
+    // node quietly missing from it.
+    var diag: Diagnostic = .{};
+    const result = loadSource(f.gpa, &f.world, &f.tree, test_registry,
+        \\[node type="Node2D" name="World"]
+        \\
+        \\[node name="X" parent="." instance="anything.tscn"]
+    , &diag);
+    try testing.expectError(error.InvalidScene, result);
+}
+
+test "overriding a node no instance created is an error" {
+    var f: Fixture = .init(testing.allocator);
+    defer f.deinit();
+
+    const library: Library = .{ .entries = &.{} };
+    // A typo in an override path would otherwise silently do nothing.
+    try f.expectLoadWithError(&library,
+        \\[node type="Node2D" name="World"]
+        \\
+        \\[node name="Nobody" parent="."]
+        \\transform2d/position = (1, 2)
+    , "to override");
+}
+
+test "saving an instance writes the header and only the overrides" {
+    var f: Fixture = .init(testing.allocator);
+    defer f.deinit();
+
+    const library: Library = .{ .entries = &.{
+        .{
+            "player.tscn",
+            \\[node type="Sprite2D" name="Player"]
+            \\transform2d/position = (10, 20)
+            \\sprite/frame = 5
+            \\
+            \\[node type="Node2D" name="Weapon" parent="."]
+            \\transform2d/position = (4, 0)
+            ,
+        },
+    } };
+
+    const text = try f.resave(&library,
+        \\[node type="Node2D" name="World"]
+        \\
+        \\[node name="Hero" parent="." instance="player.tscn"]
+        \\transform2d/rotation = 0.5
+    );
+    defer testing.allocator.free(text);
+
+    // The whole point: the instanced scene's own values are not repeated, so
+    // changing player.tscn changes every scene that instances it.
+    try testing.expectEqualStrings(
+        \\[node type="Node2D" name="World"]
+        \\
+        \\[node name="Hero" parent="." instance="player.tscn"]
+        \\transform2d/rotation = 0.5
+        \\
+    , text);
+}
+
+test "an unchanged instance saves as a bare header" {
+    var f: Fixture = .init(testing.allocator);
+    defer f.deinit();
+
+    const library: Library = .{ .entries = &.{
+        .{
+            "enemy.tscn",
+            \\[node type="Sprite2D" name="Enemy"]
+            \\transform2d/position = (10, 20)
+            \\sprite/frame = 5
+            ,
+        },
+    } };
+
+    const text = try f.resave(&library,
+        \\[node type="Node2D" name="World"]
+        \\
+        \\[node name="Guard" parent="." instance="enemy.tscn"]
+    );
+    defer testing.allocator.free(text);
+
+    // Non-default is not the same as overridden. Without a baseline these
+    // would all be written back out and the instance would stop tracking its
+    // source.
+    try testing.expectEqualStrings(
+        \\[node type="Node2D" name="World"]
+        \\
+        \\[node name="Guard" parent="." instance="enemy.tscn"]
+        \\
+    , text);
+}
+
+test "a changed node inside an instance saves as a typeless override" {
+    var f: Fixture = .init(testing.allocator);
+    defer f.deinit();
+
+    const library: Library = .{ .entries = &.{
+        .{
+            "player.tscn",
+            \\[node type="Node2D" name="Player"]
+            \\
+            \\[node type="Sprite2D" name="Weapon" parent="."]
+            \\transform2d/position = (4, 0)
+            \\sprite/frame = 3
+            ,
+        },
+    } };
+
+    const text = try f.resave(&library,
+        \\[node type="Node2D" name="World"]
+        \\
+        \\[node name="Hero" parent="." instance="player.tscn"]
+        \\
+        \\[node name="Weapon" parent="Hero"]
+        \\sprite/frame = 9
+    );
+    defer testing.allocator.free(text);
+
+    // frame changed and position did not, so only frame is written — and the
+    // node keeps no type, because player.tscn already says what it is.
+    try testing.expectEqualStrings(
+        \\[node type="Node2D" name="World"]
+        \\
+        \\[node name="Hero" parent="." instance="player.tscn"]
+        \\
+        \\[node name="Weapon" parent="Hero"]
+        \\sprite/frame = 9
+        \\
+    , text);
+}
+
+test "a node added under an instance keeps its type" {
+    var f: Fixture = .init(testing.allocator);
+    defer f.deinit();
+
+    const library: Library = .{ .entries = &.{
+        .{
+            "player.tscn",
+            \\[node type="Node2D" name="Player"]
+            ,
+        },
+    } };
+
+    const text = try f.resave(&library,
+        \\[node type="Node2D" name="World"]
+        \\
+        \\[node name="Hero" parent="." instance="player.tscn"]
+        \\
+        \\[node type="Sprite2D" name="Hat" parent="Hero"]
+        \\sprite/frame = 2
+    );
+    defer testing.allocator.free(text);
+
+    // player.tscn has no Hat, so this scene has to say what one is.
+    try testing.expectEqualStrings(
+        \\[node type="Node2D" name="World"]
+        \\
+        \\[node name="Hero" parent="." instance="player.tscn"]
+        \\
+        \\[node type="Sprite2D" name="Hat" parent="Hero"]
+        \\sprite/frame = 2
+        \\
+    , text);
+}
+
+test "an instanced scene round-trips through load, save, load" {
+    var f: Fixture = .init(testing.allocator);
+    defer f.deinit();
+
+    const library: Library = .{ .entries = &.{
+        .{
+            "player.tscn",
+            \\[node type="Sprite2D" name="Player"]
+            \\transform2d/position = (10, 20)
+            \\
+            \\[node type="Node2D" name="Weapon" parent="."]
+            \\transform2d/position = (4, 0)
+            ,
+        },
+    } };
+
+    const original =
+        \\[node type="Node2D" name="World"]
+        \\
+        \\[node name="Hero" parent="." instance="player.tscn"]
+        \\transform2d/rotation = 0.5
+        \\
+        \\[node name="Weapon" parent="Hero"]
+        \\transform2d/position = (99, 0)
+        \\
+    ;
+
+    const once = try f.resave(&library, original);
+    defer testing.allocator.free(once);
+    try testing.expectEqualStrings(original, once);
+
+    // And a second pass changes nothing, which is what makes saving safe to
+    // do repeatedly.
+    var g: Fixture = .init(testing.allocator);
+    defer g.deinit();
+    const twice = try g.resave(&library, once);
+    defer testing.allocator.free(twice);
+    try testing.expectEqualStrings(once, twice);
+}
+
+test "without a source provider an instance still saves, just verbosely" {
+    var f: Fixture = .init(testing.allocator);
+    defer f.deinit();
+
+    const library: Library = .{ .entries = &.{
+        .{
+            "enemy.tscn",
+            \\[node type="Sprite2D" name="Enemy"]
+            \\sprite/frame = 5
+            ,
+        },
+    } };
+
+    var scene = try f.loadWith(&library,
+        \\[node type="Node2D" name="World"]
+        \\
+        \\[node name="Guard" parent="." instance="enemy.tscn"]
+    );
+    defer scene.deinit(testing.allocator);
+
+    // Saving with no way to re-read the source cannot know what is an
+    // override, so it writes everything non-default. Wrong-looking but not
+    // lossy — reloading gives the same world — and far better than dropping
+    // properties it could not classify.
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try save(testing.allocator, &f.world, test_registry, scene.root, &out.writer);
+
+    try testing.expect(std.mem.indexOf(u8, out.written(), "instance=\"enemy.tscn\"") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "sprite/frame = 5") != null);
+}
+
+test "a node added under an instance lands after the instanced children" {
+    var f: Fixture = .init(testing.allocator);
+    defer f.deinit();
+
+    const library: Library = .{ .entries = &.{
+        .{
+            "player.tscn",
+            \\[node type="Node2D" name="Player"]
+            \\
+            \\[node type="Node2D" name="Weapon" parent="."]
+            ,
+        },
+    } };
+
+    // Known limitation, pinned here so it is a decision rather than a
+    // surprise: sibling order inside an instance is whatever the instanced
+    // scene says, and locally-added nodes are appended after it. A file that
+    // puts Hat first cannot express that, because reloading rebuilds the
+    // instance's own children first. Godot solves this with an `index`
+    // attribute on the override section; Strata does not have one yet.
+    const text = try f.resave(&library,
+        \\[node type="Node2D" name="World"]
+        \\
+        \\[node name="Hero" parent="." instance="player.tscn"]
+        \\
+        \\[node type="Node2D" name="Hat" parent="Hero"]
+        \\
+        \\[node name="Weapon" parent="Hero"]
+        \\transform2d/rotation = 1
+    );
+    defer testing.allocator.free(text);
+
+    // Weapon comes first on the way back out, whatever the input order was.
+    const weapon_at = std.mem.indexOf(u8, text, "name=\"Weapon\"").?;
+    const hat_at = std.mem.indexOf(u8, text, "name=\"Hat\"").?;
+    try testing.expect(weapon_at < hat_at);
 }

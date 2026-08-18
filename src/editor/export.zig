@@ -105,25 +105,80 @@ fn buildPack(gpa: Allocator, io: std.Io, options: Options, out: *std.Io.Writer) 
     // guess which of several scenes is the entry point.
     try builder.add(gpa, pack.boot_entry, std.fs.path.basename(options.scenes[0]));
 
-    for (options.scenes) |path| {
-        const text = try std.Io.Dir.cwd().readFileAlloc(
+    // Scenes reached through `instance=` are added as they are discovered, so
+    // this list grows while it is being walked.
+    var queue: std.ArrayList([]const u8) = .empty;
+    defer queue.deinit(gpa);
+    for (options.scenes) |path| try queue.append(gpa, path);
+
+    var i: usize = 0;
+    while (i < queue.items.len) : (i += 1) {
+        const path = queue.items[i];
+        const text = std.Io.Dir.cwd().readFileAlloc(
             io,
             path,
             a,
             .limited(strata.scene.loader.max_scene_bytes),
-        );
-        // Entries are keyed by base name, which is what a scene reference in a
-        // pack will mean once scenes can reference each other.
-        try builder.add(gpa, try a.dupe(u8, std.fs.path.basename(path)), text);
+        ) catch |err| {
+            // Only the scenes the caller named are required; one reached
+            // through an instance that will not read is reported by the
+            // runtime when it tries to load it.
+            if (i < options.scenes.len) return err;
+            continue;
+        };
+
+        // Top-level scenes are keyed by base name, because that is what the
+        // boot entry names. An instanced one is keyed by the path exactly as
+        // the instancing scene wrote it, because that is the string the
+        // loader will ask the pack for.
+        const key = if (i < options.scenes.len)
+            std.fs.path.basename(path)
+        else
+            path;
+        if (!contains(&builder, key)) try builder.add(gpa, try a.dupe(u8, key), text);
 
         // A scene that names scripts needs them in the pack too, or the
         // exported game boots and then cannot find its own code.
         try addScripts(gpa, io, a, &builder, text);
         try addAssets(gpa, io, a, &builder, &library, text);
+        try addInstancedScenes(gpa, a, &queue, text);
     }
 
     try builder.write(out);
     return builder.entries.items.len;
+}
+
+fn contains(builder: *const pack.Builder, name: []const u8) bool {
+    for (builder.entries.items) |existing| {
+        if (std.mem.eql(u8, existing.name, name)) return true;
+    }
+    return false;
+}
+
+/// Queues every scene a scene instances, so the whole graph reachable from the
+/// boot scene ends up in the pack.
+///
+/// A scene that instances another is useless without it, and the runtime looks
+/// the instanced one up by the exact path written in the file — so leaving it
+/// out produces an export that boots and then fails on the scene load.
+fn addInstancedScenes(
+    gpa: Allocator,
+    a: Allocator,
+    queue: *std.ArrayList([]const u8),
+    scene_text: []const u8,
+) Error!void {
+    var diag: strata.scene.format.Diagnostic = .{};
+    var doc = strata.scene.format.parse(gpa, scene_text, &diag) catch return;
+    defer doc.deinit();
+
+    for (doc.nodes) |node| {
+        const source = node.instance orelse continue;
+        for (queue.items) |existing| {
+            if (std.mem.eql(u8, existing, source)) break;
+        } else {
+            try queue.append(gpa, try a.dupe(u8, source));
+        }
+    }
 }
 
 /// Adds every asset a scene references, keyed by id.

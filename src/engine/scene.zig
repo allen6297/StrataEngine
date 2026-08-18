@@ -10,6 +10,7 @@ pub const registry = @import("scene/registry.zig");
 pub const path = @import("scene/path.zig");
 pub const format = @import("scene/format.zig");
 pub const loader = @import("scene/loader.zig");
+pub const instance = @import("scene/instance.zig");
 
 pub const Node = hierarchy.Node;
 pub const Hierarchy = hierarchy.Hierarchy;
@@ -22,6 +23,7 @@ pub const Name = path.Name;
 pub const PathMap = path.PathMap;
 pub const Document = format.Document;
 pub const Scene = loader.Scene;
+pub const InstanceOf = instance.InstanceOf;
 pub const load = loader.load;
 pub const loadSource = loader.loadSource;
 pub const save = loader.save;

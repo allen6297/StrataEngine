@@ -154,6 +154,13 @@ pub const PathMap = struct {
     pub fn count(self: *const PathMap) usize {
         return self.entries.count();
     }
+
+    /// Every path and the node it names, in no particular order. Instancing
+    /// needs this to fold a sub-scene's paths into the scene that instanced
+    /// it, prefixed by where it was attached.
+    pub fn iterator(self: *const PathMap) std.StringHashMapUnmanaged(Entity).Iterator {
+        return self.entries.iterator();
+    }
 };
 
 const testing = std.testing;

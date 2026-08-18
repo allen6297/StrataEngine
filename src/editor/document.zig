@@ -114,6 +114,9 @@ pub const Document = struct {
     world: *World,
     tree: *Hierarchy,
     reg: Registry,
+    /// How an instanced scene is resolved when a detached subtree is reloaded
+    /// by undo. Without it, undoing the deletion of an instance would fail.
+    sources: strata.scene.instance.Sources = .none,
 
     /// Holds names, component snapshots and serialised subtrees. Lives as long
     /// as the history does, since undo may need any of it again.
@@ -569,6 +572,7 @@ pub const Document = struct {
                 .before = before_entity,
                 .created = &created,
                 .created_gpa = self.gpa,
+                .sources = self.sources,
             },
             &diag,
         ) catch return error.RestoreFailed;

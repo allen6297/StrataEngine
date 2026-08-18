@@ -85,6 +85,9 @@ pub const Editor = struct {
     /// not saved with the scene.
     camera: render.Camera2D = .{},
     draw_list: render.DrawList = .empty,
+    /// Resolves `instance="..."` when loading and, on save, re-reads each
+    /// instanced scene so only overrides are written.
+    scene_sources: strata.scene.instance.DirSources,
     /// Assets found under the project's art directory. Scanned once at
     /// startup, which is also what mints ids for anything not yet imported.
     library: assets.Library,
@@ -134,6 +137,7 @@ pub const Editor = struct {
             .tree = tree,
             .doc = doc,
             .layout = layout,
+            .scene_sources = .{ .io = io, .dir = .cwd() },
             .library = .init(gpa),
             .scratch = .init(gpa),
             .log_arena = .init(gpa),
@@ -343,7 +347,7 @@ pub fn saveScene(ed: *Editor) void {
     };
     const path = ed.scene_path orelse default_scene_path;
 
-    strata.scene.loader.saveFile(
+    strata.scene.loader.saveFileWithOptions(
         ed.gpa,
         ed.io,
         ed.world,
@@ -351,6 +355,7 @@ pub fn saveScene(ed: *Editor) void {
         root,
         .cwd(),
         path,
+        .{ .sources = ed.scene_sources.sources(), .gpa = ed.gpa },
     ) catch |err| {
         ed.log("save failed: {s}: {s}", .{ path, @errorName(err) });
         return;

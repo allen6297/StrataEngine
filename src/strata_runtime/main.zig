@@ -90,6 +90,26 @@ const ScriptSources = struct {
     }
 };
 
+/// Serves instanced scenes from the mounted pack, falling back to the working
+/// directory. Same split as scripts, for the same reason: a dev run and a
+/// shipped game must resolve the same names.
+const SceneSources = struct {
+    pack: ?*strata.pack.Pack,
+    io: std.Io,
+
+    fn sources(self: *SceneSources) strata.scene.instance.Sources {
+        return .{ .ctx = self, .read = read };
+    }
+
+    fn read(ctx: ?*anyopaque, a: std.mem.Allocator, path: []const u8) std.mem.Allocator.Error!?[]const u8 {
+        const self: *SceneSources = @ptrCast(@alignCast(ctx.?));
+        if (self.pack) |p| return p.get(path);
+
+        const dir: strata.scene.instance.DirSources = .{ .io = self.io, .dir = .cwd() };
+        return dir.sources().read(@constCast(&dir), a, path);
+    }
+};
+
 /// Directory holding this executable, via SDL so it does not depend on the
 /// working directory. SDL owns the string.
 fn basePath() ?[]const u8 {
@@ -183,14 +203,17 @@ pub fn main(init: std.process.Init) !void {
         break :blk null;
     };
 
+    var scene_sources: SceneSources = .{ .pack = if (mounted) |*p| p else null, .io = init.io };
+
     if (source) |text| {
         var diag: strata.scene.format.Diagnostic = .{};
-        scene = strata.scene.loader.loadSource(
+        scene = strata.scene.loader.loadSourceWithOptions(
             gpa,
             &world,
             &tree,
             strata.scene.builtin_registry,
             text,
+            .{ .sources = scene_sources.sources() },
             &diag,
         ) catch |err| {
             std.log.err("{s}:{d}:{d}: {s}", .{ source_name, diag.line, diag.column, diag.message() });

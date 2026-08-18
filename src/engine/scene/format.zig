@@ -62,11 +62,18 @@ pub const Property = struct {
 };
 
 pub const NodeSection = struct {
+    /// Empty when the section names no type of its own, which is the case for
+    /// an instance (the type comes from the instanced scene's root) and for an
+    /// override of a node an instance already created.
     type_name: []const u8,
     name: []const u8,
     /// Path to the parent, relative to the scene root. Null on the root
     /// section itself; `"."` names the root.
     parent: ?[]const u8,
+    /// Scene file to instance here, or null for an ordinary node. The
+    /// instanced scene's root becomes this node, renamed to `name`, and this
+    /// section's properties are applied on top as overrides.
+    instance: ?[]const u8 = null,
     line: u32,
     properties: []const Property,
 };
@@ -98,13 +105,23 @@ pub fn write(doc: *const Document, w: *std.Io.Writer) std.Io.Writer.Error!void {
     for (doc.nodes, 0..) |node, i| {
         if (i != 0) try w.writeByte('\n');
 
-        try w.writeAll("[node type=");
-        try value_mod.writeQuoted(w, node.type_name);
+        try w.writeAll("[node");
+        // Omitted rather than written empty: a section with no type is one
+        // whose type comes from somewhere else, and writing `type=""` would
+        // claim otherwise.
+        if (node.type_name.len != 0) {
+            try w.writeAll(" type=");
+            try value_mod.writeQuoted(w, node.type_name);
+        }
         try w.writeAll(" name=");
         try value_mod.writeQuoted(w, node.name);
         if (node.parent) |parent| {
             try w.writeAll(" parent=");
             try value_mod.writeQuoted(w, parent);
+        }
+        if (node.instance) |source| {
+            try w.writeAll(" instance=");
+            try value_mod.writeQuoted(w, source);
         }
         try w.writeAll("]\n");
 
@@ -220,6 +237,7 @@ const Parser = struct {
         var type_name: ?[]const u8 = null;
         var name: ?[]const u8 = null;
         var parent: ?[]const u8 = null;
+        var instance: ?[]const u8 = null;
 
         while (true) {
             self.skipInlineSpace();
@@ -249,6 +267,10 @@ const Parser = struct {
             } else if (std.mem.eql(u8, key, "parent")) {
                 if (parent != null) return self.failAt(key_line, key_col, "duplicate 'parent' attribute", .{});
                 parent = attr;
+            } else if (std.mem.eql(u8, key, "instance")) {
+                if (instance != null) return self.failAt(key_line, key_col, "duplicate 'instance' attribute", .{});
+                if (attr.len == 0) return self.failAt(key_line, key_col, "'instance' cannot be empty", .{});
+                instance = attr;
             } else {
                 return self.failAt(key_line, key_col, "unknown node attribute '{s}'", .{key});
             }
@@ -256,8 +278,14 @@ const Parser = struct {
 
         try self.expectLineEnd();
 
-        const resolved_type = type_name orelse
-            return self.failAt(header_line, 1, "node is missing a 'type' attribute", .{});
+        // A type is required only when the section creates a node outright. An
+        // instance takes its type from the scene it instances, and a section
+        // with neither is an override of a node that already exists — giving
+        // either one a type would be stating something the file cannot honour.
+        if (instance != null and type_name != null) {
+            return self.failAt(header_line, 1, "a node cannot have both 'type' and 'instance'", .{});
+        }
+        const resolved_type = type_name orelse "";
         const resolved_name = name orelse
             return self.failAt(header_line, 1, "node is missing a 'name' attribute", .{});
         if (resolved_name.len == 0) {
@@ -269,10 +297,17 @@ const Parser = struct {
 
         const properties = try self.parseProperties();
 
+        // The root of a scene has to create something; an override with no
+        // parent has nothing to override.
+        if (resolved_type.len == 0 and instance == null and parent == null) {
+            return self.failAt(header_line, 1, "node is missing a 'type' attribute", .{});
+        }
+
         return .{
             .type_name = resolved_type,
             .name = resolved_name,
             .parent = parent,
+            .instance = instance,
             .line = header_line,
             .properties = properties,
         };

@@ -61,6 +61,10 @@ pub fn run(gpa: Allocator, options: Options) !void {
     defer commands.deinit();
 
     var doc: Document = .init(gpa, &world, &tree, strata.scene.builtin_registry);
+    // Undo of a deleted instance reloads it from the same place the editor
+    // loaded it from, so the two have to agree on where scenes come from.
+    const scene_sources: strata.scene.instance.DirSources = .{ .io = options.io, .dir = .cwd() };
+    doc.sources = scene_sources.sources();
     defer doc.deinit();
 
     // A saved arrangement wins over the default; a missing or unreadable one

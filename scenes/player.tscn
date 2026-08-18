@@ -1,0 +1,10 @@
+[node type="Node2D" name="Player"]
+
+[node type="ColorRect" name="Body" parent="."]
+colorrect/size = (40, 60)
+colorrect/color = (0.3, 0.6, 0.9, 1)
+
+[node type="ColorRect" name="Head" parent="."]
+transform2d/position = (0, -46)
+colorrect/size = (32, 32)
+colorrect/color = (0.95, 0.8, 0.6, 1)

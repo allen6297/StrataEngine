@@ -210,6 +210,60 @@ into known types, and a scene is heterogeneous nodes with arbitrary
 component sets — precisely the schema-unknown case, which would land in a
 `Value` tree anyway.
 
+## | Scene instancing
+
+A scene can be used inside another as a prefab. The instancing scene names
+the file and what to call it, and everything else comes from the source:
+
+```
+[node name="Hero" parent="." instance="scenes/player.tscn"]
+transform2d/position = (-180, 140)
+
+[node name="Head" parent="Hero"]
+colorrect/color = (0.9, 0.4, 0.4, 1)
+```
+
+Three kinds of section fall out of this, distinguished by which attributes
+they carry. `type=` creates a node. `instance=` loads another scene and
+makes its root this node, renamed. Neither means the section only overrides
+properties on a node an instance already created — which is why `type` had
+to become optional, and why a section can no longer be assumed to create
+anything. A section with both `type` and `instance` is rejected: the type
+would have to come from two places.
+
+What makes this worth having is that only overrides are written. Saving an
+instanced subtree re-reads the source scene and compares field by field, so
+a value the source already sets is not written again. Editing
+`player.tscn` then changes every scene that instances it. Without that
+comparison the first save would bake the source's current values into the
+instancing scene and the link would quietly stop meaning anything — so the
+saver takes a scene-source provider, and without one it writes every
+non-default field instead. Verbose, but never lossy: reloading gives the
+same world either way.
+
+Inside an instance the baseline replaces the default as what "unchanged"
+means. A field the instanced scene deliberately set to something
+non-default is not an override just for being non-default, and treating it
+as one is exactly the mistake that breaks the link.
+
+Cycles are caught by name: the stack of scene files currently open is
+passed down, and a path already on it is an error rather than a stack
+overflow. Indirect cycles are the case a naive self-check misses, so the
+whole stack is checked rather than just the immediate parent. A depth
+limit sits behind that as a backstop on the recursion.
+
+Instanced scenes are packed on export, keyed by the path exactly as the
+instancing scene wrote it, because that is the string the loader asks the
+pack for. The export follows instance references transitively, so the whole
+graph reachable from the boot scene ships.
+
+**Known limitation.** Sibling order inside an instance is whatever the
+instanced scene says, and a node added locally is appended after it. A
+file cannot express "put Hat before the instance's own children", because
+reloading rebuilds those first. Godot solves this with an `index`
+attribute on the override section; there is a test pinning the current
+behaviour so it stays a decision rather than a surprise.
+
 ## | Rendering
 
 The renderer builds a **draw list** — a flat array of screen-space quads —

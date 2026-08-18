@@ -59,6 +59,39 @@ pub const Value = union(enum) {
         return .{ .tuple = .init(&.{ x, y, z, w }) };
     }
 
+    /// Whether two values would be written identically.
+    ///
+    /// Numeric kinds compare across `int` and `float`, because the parser
+    /// leaves whole numbers integral until a field type decides — `1` and
+    /// `1.0` are the same value in a scene file and have to compare equal, or
+    /// the override diff would write out fields that did not change.
+    pub fn eql(a: Value, b: Value) bool {
+        switch (a) {
+            .int, .float => switch (b) {
+                .int, .float => return a.asFloat() == b.asFloat(),
+                else => return false,
+            },
+            else => {},
+        }
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+        return switch (a) {
+            .bool => a.bool == b.bool,
+            .string => std.mem.eql(u8, a.string, b.string),
+            .path => std.mem.eql(u8, a.path, b.path),
+            .asset => a.asset == b.asset,
+            .tuple => std.mem.eql(f64, a.tuple.slice(), b.tuple.slice()),
+            .int, .float => unreachable,
+        };
+    }
+
+    fn asFloat(v: Value) f64 {
+        return switch (v) {
+            .int => |i| @floatFromInt(i),
+            .float => |f| f,
+            else => unreachable,
+        };
+    }
+
     pub fn format(v: Value, w: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (v) {
             .bool => |b| try w.writeAll(if (b) "true" else "false"),
@@ -164,4 +197,22 @@ test "strings escape what would break the line" {
     try expectFormat("\"a\\\"b\"", .{ .string = "a\"b" });
     try expectFormat("\"a\\\\b\"", .{ .string = "a\\b" });
     try expectFormat("\"a\\nb\"", .{ .string = "a\nb" });
+}
+
+test "values compare by what they would be written as" {
+    try std.testing.expect(Value.eql(.{ .bool = true }, .{ .bool = true }));
+    try std.testing.expect(!Value.eql(.{ .bool = true }, .{ .bool = false }));
+
+    // A whole number may arrive as either kind depending on how it was
+    // written, and they mean the same thing.
+    try std.testing.expect(Value.eql(.{ .int = 1 }, .{ .float = 1.0 }));
+    try std.testing.expect(!Value.eql(.{ .int = 1 }, .{ .float = 1.5 }));
+
+    try std.testing.expect(Value.eql(.tuple2(1, 2), .tuple2(1, 2)));
+    try std.testing.expect(!Value.eql(.tuple2(1, 2), .tuple2(1, 3)));
+    // Different arity is different, not a prefix match.
+    try std.testing.expect(!Value.eql(.tuple2(1, 2), .tuple3(1, 2, 0)));
+
+    try std.testing.expect(Value.eql(.{ .string = "a" }, .{ .string = "a" }));
+    try std.testing.expect(!Value.eql(.{ .string = "a" }, .{ .path = "a" }));
 }
