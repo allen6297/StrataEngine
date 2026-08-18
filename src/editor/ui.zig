@@ -324,6 +324,10 @@ fn toolbar(ed: *Editor) Allocator.Error!void {
         saveScene(ed);
     }
 
+    if (dvui.button(@src(), "Play", .{}, .{})) {
+        playScene(ed);
+    }
+
     if (dvui.button(@src(), "Add Node", .{}, .{})) {
         try addNode(ed);
     }
@@ -366,6 +370,62 @@ pub const default_scene_path = "untitled.tscn";
 
 /// Writes the scene back to where it came from. Reports into the output panel
 /// rather than stderr, since the editor is the thing being used.
+/// Saves and launches the runtime on the current scene.
+///
+/// A separate process rather than simulating in the editor. The editor
+/// deliberately does not step physics or scripts — a scene that ran while you
+/// edited it would drift from the file on disk — so "play" has to mean
+/// something else entirely, and the runtime is already that something.
+///
+/// Saving first because the runtime reads the file, not the editor's memory.
+/// Playing a scene and seeing the version from before your last three edits
+/// would be worse than not having the button.
+pub fn playScene(ed: *Editor) void {
+    if (ed.root == .none) {
+        ed.log("play: nothing to run", .{});
+        return;
+    }
+    saveScene(ed);
+    const path = ed.scene_path orelse {
+        ed.log("play: the scene has no path to run", .{});
+        return;
+    };
+
+    const runtime = runtimePath(ed) orelse {
+        ed.log("play: cannot find strata_runtime beside the editor", .{});
+        return;
+    };
+
+    // Spawned, not run: `run` waits for the child, which would freeze the
+    // editor for as long as the game was open. Streams are inherited so the
+    // runtime's own diagnostics land in the terminal the editor was started
+    // from rather than vanishing.
+    //
+    // The child is never reaped, so each playtest leaves a zombie entry until
+    // the editor exits. Deliberate: this standard library has no non-blocking
+    // wait, and the alternatives are worse — waiting blocks the editor, and
+    // reaping at shutdown would hang it behind a game the user left open. A
+    // handful of dead PIDs per session is the cheapest wrong thing here.
+    _ = std.process.spawn(ed.io, .{
+        .argv = &.{ runtime, path },
+    }) catch |err| {
+        ed.log("play: {s}", .{@errorName(err)});
+        return;
+    };
+    ed.log("playing {s}", .{path});
+}
+
+/// The runtime binary, looked for beside the editor.
+///
+/// Beside rather than on PATH: the two are built together and a mismatched
+/// pair is worse than none, so the one next to this executable is the one that
+/// matches it.
+fn runtimePath(ed: *Editor) ?[]const u8 {
+    const raw = strata.platform.c.SDL_GetBasePath() orelse return null;
+    const base = std.mem.span(raw);
+    return std.fs.path.join(ed.scratch.allocator(), &.{ base, "strata_runtime" }) catch null;
+}
+
 pub fn saveScene(ed: *Editor) void {
     if (ed.root == .none) {
         ed.log("save: nothing to save", .{});

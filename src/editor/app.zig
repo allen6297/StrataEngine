@@ -41,6 +41,9 @@ pub const Options = struct {
     /// Inject one Ctrl+Z. For checking that a scripted edit is a single undo
     /// entry rather than one per frame it took.
     scripted_undo: bool = false,
+    /// Press Play once, so the launch path can be checked without a person
+    /// clicking the button.
+    scripted_play: bool = false,
     /// Scene file to open. Without one the editor starts on a bare root.
     open: ?[]const u8 = null,
     /// Drag the Nth visible tree row onto the Mth, as `.{ from, to }`. Injects
@@ -176,6 +179,9 @@ pub fn run(gpa: Allocator, options: Options) !void {
         // Before the scripted save, so the saved file shows the undone state.
         if (options.scripted_undo and frames == 7) {
             _ = try win.addEventKey(.{ .code = .z, .action = .down, .mod = .lcontrol });
+        }
+        if (options.scripted_play and frames == 9) {
+            ui.playScene(&editor);
         }
         if (options.scripted_save and frames == 8) {
             _ = try win.addEventKey(.{ .code = .s, .action = .down, .mod = .lcontrol });
@@ -319,6 +325,15 @@ fn handleShortcuts(editor: *Editor) void {
             else => continue,
         };
         if (key.action == .up) continue;
+
+        // F5 takes no modifier, so it is checked before the modifier gate the
+        // rest of the shortcuts sit behind.
+        if (key.code == .f5) {
+            event.handled = true;
+            ui.playScene(editor);
+            continue;
+        }
+
         if (!(key.mod.control() or key.mod.command())) continue;
 
         switch (key.code) {
