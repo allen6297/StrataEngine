@@ -223,10 +223,33 @@ sprite because nothing can reference a texture yet — `AssetId` has no
 import pipeline behind it. `Sprite2D` arrives with that and slots into the
 same list.
 
-Writing an engine-native SDL_GPU pass means authoring and cross-compiling
-shaders to SPIR-V, MSL and DXIL, which is a build-system dependency worth
-taking on deliberately rather than in passing. Until then dvui's pipeline
-does the rasterising and the draw list stays the contract between them.
+There are now two backends, which is what makes the draw list an
+abstraction rather than a detour. The editor viewport submits through
+dvui so the scene composites with the UI; `strata_runtime` submits
+through the engine's own SDL_GPU pass, with no dvui in the binary.
+
+**Shaders are committed as bytecode.** SDL_GPU takes SPIR-V for Vulkan,
+MSL for Metal and DXIL for D3D12, so a `.glsl` in the repo is not enough.
+The alternative — a cross-compiler in the build — is a C dependency paid
+by everyone on every clean build, to save a step taken only when a shader
+changes. `src/engine/render/shaders/compile.sh` regenerates them and
+records the toolchain (glslc, spirv-cross, dxc). DXIL is signed;
+unsigned DXIL fails D3D12 validation.
+
+## | Runtime
+
+`strata_runtime` is the binary a shipped game runs on: the engine and
+nothing else. Export copies it, appends a pack file, and the result is the
+game — so it must never pull in the editor or dvui, and the build keeps
+them in separate modules to make that structural rather than a matter of
+discipline.
+
+    zig build runtime -- scenes/demo.tscn
+
+`--headless` runs the frame loop with no window, and `--screenshot` writes
+the last frame. The runtime has no dvui, so that capture renders into an
+offscreen target, blits it to the window and downloads it — which is also
+why the pixel format is read from the swapchain rather than assumed.
 
 ## | Frame
 

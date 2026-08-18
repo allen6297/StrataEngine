@@ -1,0 +1,180 @@
+//! `strata_runtime`: the binary a shipped game runs on.
+//!
+//! No editor, no dvui. It links the engine and nothing else, which is the whole
+//! point — export copies this, appends a pack file, and the result is the game.
+//!
+//! It is also what proves the draw list is an abstraction rather than a detour.
+//! The editor viewport submits that list through dvui so it composites with the
+//! UI; this submits the same list through the engine's own SDL_GPU pass. Two
+//! consumers, one list.
+
+const std = @import("std");
+const Io = std.Io;
+
+const strata = @import("Strata");
+
+const Options = struct {
+    /// Scene to load and run.
+    scene: ?[]const u8 = null,
+    /// Stop after this many frames. 0 runs until the window closes.
+    frames: u32 = 0,
+    width: u32 = 1280,
+    height: u32 = 720,
+    /// Run the frame loop with no window, for checking the non-rendering half.
+    headless: bool = false,
+    /// Write the last frame to this path as a BMP. The runtime has no dvui, so
+    /// this goes through GPU readback rather than dvui.Picture.
+    screenshot: ?[:0]const u8 = null,
+};
+
+pub fn main(init: std.process.Init) !void {
+    const gpa: std.mem.Allocator = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(gpa);
+
+    var options: Options = .{};
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--frames")) {
+            i += 1;
+            if (i == args.len) return error.MissingFrameCount;
+            options.frames = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--headless")) {
+            options.headless = true;
+        } else if (std.mem.eql(u8, arg, "--width")) {
+            i += 1;
+            if (i == args.len) return error.MissingWidth;
+            options.width = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--height")) {
+            i += 1;
+            if (i == args.len) return error.MissingHeight;
+            options.height = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--screenshot")) {
+            i += 1;
+            if (i == args.len) return error.MissingScreenshotPath;
+            options.screenshot = try gpa.dupeZ(u8, args[i]);
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            std.log.err("unknown argument '{s}'", .{arg});
+            return error.BadUsage;
+        } else {
+            // A bare path is the scene, so `strata_runtime game.tscn` works.
+            options.scene = arg;
+        }
+    }
+
+    var stdout_buffer: [1024]u8 = undefined;
+    var stdout_file_writer: Io.File.Writer = .init(.stdout(), init.io, &stdout_buffer);
+    const stdout = &stdout_file_writer.interface;
+
+    var world: strata.World = .init(gpa);
+    defer world.deinit();
+    var tree: strata.Hierarchy = .empty;
+    defer tree.deinit(gpa);
+    var commands: strata.CommandBuffer = .init(gpa);
+    defer commands.deinit();
+
+    var scene: ?strata.scene.Scene = null;
+    defer if (scene) |*s| s.deinit(gpa);
+
+    if (options.scene) |path| {
+        var diag: strata.scene.format.Diagnostic = .{};
+        scene = strata.scene.loader.loadFile(
+            gpa,
+            init.io,
+            &world,
+            &tree,
+            strata.scene.builtin_registry,
+            .cwd(),
+            path,
+            &diag,
+        ) catch |err| {
+            std.log.err("{s}:{d}:{d}: {s}", .{ path, diag.line, diag.column, diag.message() });
+            return err;
+        };
+    }
+
+    const stage: strata.app.Stage = .{
+        .world = &world,
+        .tree = &tree,
+        .commands = &commands,
+        .gpa = gpa,
+    };
+
+    if (options.headless) {
+        var frame: u32 = 0;
+        while (options.frames == 0 or frame < options.frames) : (frame += 1) {
+            try strata.app.step(stage);
+        }
+        try stdout.print("strata_runtime: {d} headless frames, {d} nodes\n", .{
+            frame,
+            world.count(strata.Node),
+        });
+        try stdout.flush();
+        return;
+    }
+
+    var window: strata.platform.Window = strata.platform.Window.open(.{
+        .title = "Strata",
+        .width = options.width,
+        .height = options.height,
+    }) catch |err| {
+        std.log.err("could not open a window: {s}", .{strata.platform.lastError()});
+        return err;
+    };
+    defer window.close();
+
+    var renderer: strata.render.gpu.Renderer = strata.render.gpu.Renderer.init(gpa, &window) catch |err| {
+        std.log.err("could not start the renderer: {s} ({s})", .{
+            @errorName(err),
+            strata.platform.lastError(),
+        });
+        return err;
+    };
+    defer renderer.deinit();
+
+    var draw_list: strata.render.DrawList = .empty;
+    defer draw_list.deinit(gpa);
+
+    // Centred on the origin, which is where a scene authored in the editor
+    // viewport sits by default.
+    var camera: strata.render.Camera2D = .{};
+    const clear: strata.math.Color = .{ .r = 0.06, .g = 0.06, .b = 0.08, .a = 1 };
+
+    try stdout.print("strata_runtime: {s}, {d} nodes\n", .{
+        if (options.scene) |p| p else "no scene",
+        world.count(strata.Node),
+    });
+    try stdout.flush();
+
+    var frame: u32 = 0;
+    while (true) : (frame += 1) {
+        const input = window.poll();
+        if (input.quit or input.pressed(.escape)) break;
+
+        // input -> systems -> flush -> refresh -> propagate -> render.
+        // Systems are what scripting will slot into.
+        try strata.app.step(stage);
+
+        const viewport: strata.math.Vec2 = .{
+            .x = @floatFromInt(input.width),
+            .y = @floatFromInt(input.height),
+        };
+        try draw_list.build(gpa, &world, camera, viewport);
+
+        const last = options.frames != 0 and frame + 1 >= options.frames;
+        const capture: ?[*:0]const u8 = if (last) if (options.screenshot) |p| p.ptr else null else null;
+
+        renderer.drawCapturing(&draw_list, viewport, clear, capture) catch |err| switch (err) {
+            // A resize or a minimise can drop the swapchain for a frame; that
+            // is not a reason to take the game down.
+            error.SwapchainUnavailable => {},
+            else => return err,
+        };
+
+        if (options.frames != 0 and frame + 1 >= options.frames) break;
+    }
+    _ = &camera;
+
+    try stdout.print("strata_runtime: ran {d} frames\n", .{frame + 1});
+    try stdout.flush();
+}

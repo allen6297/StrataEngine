@@ -75,15 +75,38 @@ pub fn build(b: *std.Build) void {
     run_cmd.step.dependOn(b.getInstallStep());
     if (b.args) |args| run_cmd.addArgs(args);
 
-    const run_step = b.step("run", "Run the app");
+    const run_step = b.step("run", "Run the editor");
     run_step.dependOn(&run_cmd.step);
+
+    // --- runtime ---------------------------------------------------------
+
+    // The binary a shipped game runs on: the engine and nothing else. Export
+    // copies this and appends a pack file, so it must not pull in the editor
+    // or dvui.
+    const runtime = b.addExecutable(.{
+        .name = "strata_runtime",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/strata_runtime/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "Strata", .module = mod }},
+        }),
+    });
+    b.installArtifact(runtime);
+
+    const run_runtime = b.addRunArtifact(runtime);
+    run_runtime.step.dependOn(b.getInstallStep());
+    if (b.args) |args| run_runtime.addArgs(args);
+
+    const runtime_step = b.step("runtime", "Run a scene on the runtime");
+    runtime_step.dependOn(&run_runtime.step);
 
     // --- tests -----------------------------------------------------------
 
     // One test binary per module: a test executable covers a single module, so
     // the engine, the editor and the CLI each need their own.
     const test_step = b.step("test", "Run tests");
-    for ([_]*std.Build.Module{ mod, editor_mod, exe.root_module }) |test_mod| {
+    for ([_]*std.Build.Module{ mod, editor_mod, exe.root_module, runtime.root_module }) |test_mod| {
         const tests = b.addTest(.{ .root_module = test_mod });
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }

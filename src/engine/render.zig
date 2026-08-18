@@ -16,6 +16,10 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+/// The engine's own SDL_GPU pass. The editor viewport submits the same draw
+/// list through dvui instead; this is what `strata_runtime` uses.
+pub const gpu = @import("render/gpu.zig");
+
 const ecs = @import("ecs.zig");
 const math = @import("math.zig");
 const scene = @import("scene.zig");
@@ -163,6 +167,12 @@ pub const DrawList = struct {
 const testing = std.testing;
 const Hierarchy = scene.Hierarchy;
 const eps = 1e-4;
+
+test {
+    // Without this the GPU backend is never referenced, so Zig never analyses
+    // it and its tests silently do not run.
+    testing.refAllDecls(@This());
+}
 
 test "the camera centres the world origin by default" {
     const cam: Camera2D = .{};

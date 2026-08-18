@@ -13,6 +13,7 @@ src/rosegold/
 # screenshots are debug output.
 editor-layout.zon
 strata-frame.png
+strata-frame.bmp
 
 # macOS
 .DS_Store

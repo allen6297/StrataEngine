@@ -62,6 +62,7 @@
         "src/engine",
         "src/editor",
         "src/strata",
+        "src/strata_runtime",
         "README.md",
     },
 }

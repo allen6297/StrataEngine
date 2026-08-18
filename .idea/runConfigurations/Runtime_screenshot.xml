@@ -1,0 +1,6 @@
+<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="Runtime screenshot" type="ZIGBRAINS_BUILD" factoryName="ZIGBRAINS_BUILD">
+    <ZigBrainsOption name="buildSteps" value="runtime -- scenes/demo.tscn --frames 20 --screenshot strata-frame.bmp" />
+    <method v="2" />
+  </configuration>
+</component>
