@@ -33,16 +33,65 @@ const ComponentInfo = strata.scene.registry.ComponentInfo;
 const FieldKind = strata.scene.registry.FieldKind;
 const Value = strata.scene.Value;
 const render = strata.render;
+const render3d = strata.render3d;
 const assets = strata.assets;
 const Vec2 = strata.math.Vec2;
 
 const indent_per_level = 14;
 
 /// Which directions a viewport move is allowed in.
-const Axis = enum { free, x, y };
+///
+/// `z` only ever applies in the 3D viewport; a 2D scene has no third axis to
+/// constrain to.
+const Axis = enum { free, x, y, z };
+
+/// The editor's 3D view: a camera on a sphere around a focus point.
+///
+/// Orbit rather than free-fly. A fly camera is better for walking a level and
+/// worse for everything else an editor does, and it needs its own movement
+/// keys — which would collide with the ones a game is being built around.
+const Orbit = struct {
+    focus: strata.math.Vec3 = .{},
+    /// Radians. Yaw around world up, pitch away from the horizon.
+    yaw: f32 = 0.6,
+    pitch: f32 = 0.5,
+    distance: f32 = 14,
+
+    pub const min_pitch = -1.5;
+    pub const max_pitch = 1.5;
+    pub const min_distance = 0.5;
+    pub const max_distance = 500;
+
+    fn camera(self: Orbit) render3d.Camera3D {
+        const cos_pitch = @cos(self.pitch);
+        const offset: strata.math.Vec3 = .init(
+            @sin(self.yaw) * cos_pitch,
+            @sin(self.pitch),
+            @cos(self.yaw) * cos_pitch,
+        );
+        return .{
+            .position = self.focus.add(offset.scaled(self.distance)),
+            .target = self.focus,
+            .up = .init(0, 1, 0),
+        };
+    }
+};
+
+/// A triangle projected to screen space, ready to fill.
+const Facet = struct {
+    points: [3]Vec2,
+    /// View-space depth of the centroid, for sorting.
+    depth: f32,
+    color: dvui.Color,
+};
 
 const ViewportDrag = struct {
     id: NodeId,
+    /// 3D equivalents of `start` and `grab`, used by the 3D viewport. Kept in
+    /// the same struct because a drag is a drag; only one pair is meaningful
+    /// at a time, decided by which viewport started it.
+    start3d: strata.math.Vec3 = .{},
+    grab3d: strata.math.Vec3 = .{},
     /// Local position when the drag began — the value undo restores.
     start: Vec2,
     /// World position of the pointer when the drag began, so the node does
@@ -109,6 +158,11 @@ pub const Editor = struct {
     /// not saved with the scene.
     camera: render.Camera2D = .{},
     draw_list: render.DrawList = .empty,
+    draw_list_3d: render3d.DrawList3D = .empty,
+    /// Where the 3D viewport is looking. Editor state, like `camera`.
+    orbit: Orbit = .{},
+    /// Triangles projected this frame, reused so a rebuild does not allocate.
+    facets: std.ArrayList(Facet) = .empty,
     /// Resolves `instance="..."` when loading and, on save, re-reads each
     /// instanced scene so only overrides are written.
     scene_sources: strata.scene.instance.DirSources,
@@ -179,6 +233,8 @@ pub const Editor = struct {
         self.rows.deinit(self.gpa);
         self.messages.deinit(self.gpa);
         self.draw_list.deinit(self.gpa);
+        self.draw_list_3d.deinit(self.gpa);
+        self.facets.deinit(self.gpa);
         var it = self.images.valueIterator();
         while (it.next()) |img| img.deinit();
         self.images.deinit(self.gpa);
@@ -779,6 +835,14 @@ fn viewportPanel(ed: *Editor) Allocator.Error!void {
     const viewport: Vec2 = .{ .x = rect.w / scale, .y = rect.h / scale };
     if (viewport.x <= 0 or viewport.y <= 0) return;
 
+    // A scene with meshes gets the 3D view. Deciding from content rather than
+    // from a mode toggle means a 3D scene is never opened into a viewport that
+    // cannot show it.
+    if (ed.world.count(render3d.MeshInstance3D) > 0) {
+        try viewport3D(ed, area.data(), rect, viewport, scale);
+        return;
+    }
+
     handleViewportInput(ed, area.data(), rect, viewport, scale);
 
     drawGrid(ed, rect, viewport, scale);
@@ -864,6 +928,534 @@ fn texturedQuad(
     builder.appendTriangles(&.{ 0, 1, 2, 0, 2, 3 });
 
     dvui.renderTriangles(builder.build_unowned(), texture) catch {};
+}
+
+// --- 3D viewport ---------------------------------------------------------
+
+/// Orbit with a drag on empty space, select with a click, move with a drag on
+/// a node or a gizmo axis, zoom with the wheel.
+///
+/// The same gestures as the 2D viewport, which matters more than matching any
+/// particular other editor: switching between a 2D and a 3D scene should not
+/// change what the mouse means.
+fn handleViewport3DInput(
+    ed: *Editor,
+    wd: *dvui.WidgetData,
+    rect: dvui.Rect.Physical,
+    viewport: Vec2,
+    scale: f32,
+) void {
+    _ = scale;
+    for (dvui.events()) |*event| {
+        if (!dvui.eventMatchSimple(event, wd)) continue;
+
+        const me = switch (event.evt) {
+            .mouse => |m| m,
+            else => continue,
+        };
+        const local: Vec2 = .{
+            .x = (me.p.x - rect.x) / dvui.windowNaturalScale(),
+            .y = (me.p.y - rect.y) / dvui.windowNaturalScale(),
+        };
+
+        switch (me.action) {
+            .press => {
+                if (!me.button.pointer()) continue;
+                event.handle(@src(), wd);
+                dvui.captureMouse(wd, event.num);
+
+                if (me.button != .left) {
+                    dvui.dragPreStart(me.button, me.p, .{ .name = orbit_drag, .cursor = .arrow_all });
+                    continue;
+                }
+                if (beginMove3D(ed, local, viewport)) {
+                    dvui.dragPreStart(me.button, me.p, .{ .name = move_drag, .cursor = .arrow_all });
+                } else {
+                    dvui.dragPreStart(me.button, me.p, .{ .name = orbit_drag, .cursor = .arrow_all });
+                }
+            },
+            .motion => {
+                if (!dvui.captured(wd.id)) continue;
+
+                if (dvui.dragging(me.p, move_drag)) |_| {
+                    event.handle(@src(), wd);
+                    applyMove3D(ed, local, viewport);
+                    continue;
+                }
+                if (dvui.dragging(me.p, orbit_drag)) |delta| {
+                    event.handle(@src(), wd);
+                    const s = dvui.windowNaturalScale();
+                    ed.orbit.yaw -= delta.x / s * 0.01;
+                    ed.orbit.pitch = std.math.clamp(
+                        ed.orbit.pitch + delta.y / s * 0.01,
+                        Orbit.min_pitch,
+                        Orbit.max_pitch,
+                    );
+                }
+            },
+            .release => {
+                if (!me.button.pointer()) continue;
+                if (!dvui.captured(wd.id)) continue;
+                event.handle(@src(), wd);
+                dvui.captureMouse(null, event.num);
+                dvui.dragEnd();
+                finishMove(ed);
+            },
+            .wheel_y => {
+                event.handle(@src(), wd);
+                // Multiplicative, so a step feels the same close up and far
+                // away. Linear zoom crawls when distant and overshoots when near.
+                ed.orbit.distance = std.math.clamp(
+                    ed.orbit.distance * std.math.pow(f32, 0.9, me.action.wheel_y),
+                    Orbit.min_distance,
+                    Orbit.max_distance,
+                );
+            },
+            else => {},
+        }
+    }
+}
+
+/// Selects what the cursor is over and arms a move. False means empty space,
+/// which the caller turns into an orbit.
+fn beginMove3D(ed: *Editor, point: Vec2, viewport: Vec2) bool {
+    const camera = ed.orbit.camera();
+
+    if (gizmo3DAxisAt(ed, camera, point, viewport)) |axis| {
+        return arm3D(ed, ed.selected, camera, point, viewport, axis);
+    }
+
+    const ray = render3d.rayThrough(camera, point, viewport);
+    const hit = render3d.pick(&ed.draw_list_3d, ray);
+    if (hit == .none) {
+        ed.selected = .none;
+        return false;
+    }
+
+    const id = ed.doc.idOf(hit);
+    ed.selected = id;
+    revealAncestors(ed, id);
+    return arm3D(ed, id, camera, point, viewport, .free);
+}
+
+fn arm3D(
+    ed: *Editor,
+    id: NodeId,
+    camera: render3d.Camera3D,
+    point: Vec2,
+    viewport: Vec2,
+    axis: Axis,
+) bool {
+    const e = ed.doc.entityOf(id) orelse return false;
+    const transform = ed.world.get(strata.scene.Transform3D, e) orelse return false;
+
+    ed.moving = .{
+        .id = id,
+        // Reused from the 2D drag, where it holds a Vec2. Here only x is
+        // meaningful: the grab is a distance along the drag axis on screen.
+        .start = .{},
+        .grab = .{},
+        .axis = axis,
+        .start3d = transform.position,
+        .grab3d = grabPoint3D(ed, camera, point, viewport, axis),
+    };
+    return true;
+}
+
+/// Where on the drag plane the pointer is, in world space.
+///
+/// A free move slides along a plane facing the camera; an axis move projects
+/// onto that axis. Both are answered by intersecting the pick ray with a
+/// plane through the node, which is why they share this.
+fn grabPoint3D(
+    ed: *Editor,
+    camera: render3d.Camera3D,
+    point: Vec2,
+    viewport: Vec2,
+    axis: Axis,
+) strata.math.Vec3 {
+    const e = ed.doc.entityOf(ed.selected) orelse return .{};
+    const transform = ed.world.get(strata.scene.Transform3D, e) orelse return .{};
+    const origin = transform.world.origin;
+
+    const ray = render3d.rayThrough(camera, point, viewport);
+    const normal = dragPlaneNormal(camera, axis);
+    return intersectPlane(ray, origin, normal) orelse origin;
+}
+
+/// The plane a drag slides along.
+///
+/// For a free move it faces the camera, so the node tracks the cursor. For an
+/// axis move it contains the axis and faces the camera as much as it can —
+/// dragging along an axis you are looking straight down has no good answer,
+/// and this at least degrades to "barely moves" rather than "flies away".
+fn dragPlaneNormal(camera: render3d.Camera3D, axis: Axis) strata.math.Vec3 {
+    const to_camera = camera.position.sub(camera.target).normalized();
+    const direction: strata.math.Vec3 = switch (axis) {
+        .free => return to_camera,
+        .x => .init(1, 0, 0),
+        .y => .init(0, 1, 0),
+        .z => .init(0, 0, 1),
+    };
+    const side = direction.cross(to_camera);
+    if (side.length() < 1e-4) return to_camera;
+    return side.cross(direction).normalized();
+}
+
+fn intersectPlane(
+    ray: render3d.Ray,
+    point: strata.math.Vec3,
+    normal: strata.math.Vec3,
+) ?strata.math.Vec3 {
+    const denominator = ray.direction.dot(normal);
+    if (@abs(denominator) < 1e-6) return null;
+    const t = point.sub(ray.origin).dot(normal) / denominator;
+    if (t < 0) return null;
+    return ray.at(t);
+}
+
+fn applyMove3D(ed: *Editor, point: Vec2, viewport: Vec2) void {
+    const drag = &(ed.moving orelse return);
+    const e = ed.doc.entityOf(drag.id) orelse return;
+    const transform = ed.world.get(strata.scene.Transform3D, e) orelse return;
+
+    const camera = ed.orbit.camera();
+    const now = grabPoint3D(ed, camera, point, viewport, drag.axis);
+    var delta = now.sub(drag.grab3d);
+
+    switch (drag.axis) {
+        .free => {},
+        .x => delta = .init(delta.x, 0, 0),
+        .y => delta = .init(0, delta.y, 0),
+        .z => delta = .init(0, 0, delta.z),
+    }
+
+    // World delta into the parent's space, same as the 2D path.
+    const parent = parentBasis3D(ed, e);
+    const local = invertBasis(parent).mulVec(delta);
+    transform.position = drag.start3d.add(local);
+    drag.moved = true;
+}
+
+fn parentBasis3D(ed: *Editor, e: Entity) strata.math.Mat3 {
+    const node = ed.world.get(strata.scene.Node, e) orelse return .identity;
+    if (node.parent == .none) return .identity;
+    const parent = ed.world.get(strata.scene.Transform3D, node.parent) orelse return .identity;
+    return parent.world.basis;
+}
+
+fn invertBasis(b: strata.math.Mat3) strata.math.Mat3 {
+    const det = b.c0.dot(b.c1.cross(b.c2));
+    if (@abs(det) < 1e-12) return .identity;
+    const inv = 1 / det;
+    const r0 = b.c1.cross(b.c2).scaled(inv);
+    const r1 = b.c2.cross(b.c0).scaled(inv);
+    const r2 = b.c0.cross(b.c1).scaled(inv);
+    return .{
+        .c0 = .init(r0.x, r1.x, r2.x),
+        .c1 = .init(r0.y, r1.y, r2.y),
+        .c2 = .init(r0.z, r1.z, r2.z),
+    };
+}
+
+/// The three axis handles, in world space.
+fn gizmo3DAxes(ed: *Editor, camera: render3d.Camera3D) ?struct {
+    origin: strata.math.Vec3,
+    length: f32,
+} {
+    const e = ed.doc.entityOf(ed.selected) orelse return null;
+    const transform = ed.world.get(strata.scene.Transform3D, e) orelse return null;
+    const origin = transform.world.origin;
+
+    // Scaled with distance so the gizmo keeps roughly the same size on screen
+    // however far away the node is. A world-sized gizmo is a speck across a
+    // level and swallows the screen up close.
+    const distance = camera.position.sub(origin).length();
+    return .{ .origin = origin, .length = @max(distance * 0.12, 0.2) };
+}
+
+fn gizmo3DAxisAt(ed: *Editor, camera: render3d.Camera3D, point: Vec2, viewport: Vec2) ?Axis {
+    const axes = gizmo3DAxes(ed, camera) orelse return null;
+    const vp = camera.viewProjection(viewport);
+    const origin = projectToViewport(vp, axes.origin, viewport) orelse return null;
+
+    for ([_]struct { Axis, strata.math.Vec3 }{
+        .{ .x, .init(1, 0, 0) },
+        .{ .y, .init(0, 1, 0) },
+        .{ .z, .init(0, 0, 1) },
+    }) |entry| {
+        const world_end = axes.origin.add(entry[1].scaled(axes.length));
+        const end = projectToViewport(vp, world_end, viewport) orelse continue;
+        if (nearSegment(point, origin, end)) return entry[0];
+    }
+    return null;
+}
+
+fn drawGizmo3D(
+    ed: *Editor,
+    camera: render3d.Camera3D,
+    rect: dvui.Rect.Physical,
+    viewport: Vec2,
+    scale: f32,
+) void {
+    const axes = gizmo3DAxes(ed, camera) orelse return;
+    const vp = camera.viewProjection(viewport);
+    const origin = projectToViewport(vp, axes.origin, viewport) orelse return;
+
+    const active = if (ed.moving) |m| m.axis else Axis.free;
+    const highlight: dvui.Color = .{ .r = 0xff, .g = 0xd0, .b = 0x60 };
+
+    for ([_]struct { Axis, strata.math.Vec3, dvui.Color }{
+        .{ .x, .init(1, 0, 0), .{ .r = 0xe0, .g = 0x50, .b = 0x50 } },
+        .{ .y, .init(0, 1, 0), .{ .r = 0x50, .g = 0xd0, .b = 0x60 } },
+        .{ .z, .init(0, 0, 1), .{ .r = 0x50, .g = 0x80, .b = 0xe0 } },
+    }) |entry| {
+        const end = projectToViewport(vp, axes.origin.add(entry[1].scaled(axes.length)), viewport) orelse continue;
+        const color = if (active == entry[0]) highlight else entry[2];
+        fillLine(origin, end, 3, rect, scale, color);
+        fillQuad(.{
+            end.add(.{ .x = -5, .y = -5 }),
+            end.add(.{ .x = 5, .y = -5 }),
+            end.add(.{ .x = 5, .y = 5 }),
+            end.add(.{ .x = -5, .y = 5 }),
+        }, rect, scale, color);
+    }
+}
+
+/// A wireframe box around the selected node, drawn on top of the scene.
+fn outlineSelection3D(
+    ed: *Editor,
+    camera: render3d.Camera3D,
+    rect: dvui.Rect.Physical,
+    viewport: Vec2,
+    scale: f32,
+) void {
+    const e = ed.doc.entityOf(ed.selected) orelse return;
+
+    var model: ?strata.math.Mat4 = null;
+    for (ed.draw_list_3d.draws.items) |draw| {
+        if (draw.entity == e) model = draw.model;
+    }
+    const m = model orelse return;
+
+    const vp = camera.viewProjection(viewport);
+    const highlight: dvui.Color = .{ .r = 0xff, .g = 0xb0, .b = 0x30 };
+
+    // The twelve edges of the unit cube the primitive fits inside.
+    for (0..8) |i| {
+        for (0..3) |bit| {
+            const shift: u3 = @intCast(bit);
+            const one = @as(usize, 1) << shift;
+            if (i & one != 0) continue;
+            const a = transformPoint(m, cubeCorner(i));
+            const b = transformPoint(m, cubeCorner(i | one));
+            drawLine3D(vp, a, b, highlight, rect, viewport, scale);
+        }
+    }
+}
+
+fn cubeCorner(i: usize) strata.math.Vec3 {
+    return .init(
+        if (i & 1 != 0) 0.5 else -0.5,
+        if (i & 2 != 0) 0.5 else -0.5,
+        if (i & 4 != 0) 0.5 else -0.5,
+    );
+}
+
+
+/// Draws the 3D scene and handles its input.
+///
+/// Projected and shaded on the CPU, then filled through dvui. The runtime's
+/// SDL_GPU path would be better, but dvui owns the GPU device here and
+/// borrowing it for a second pipeline is a lot of plumbing for a preview.
+/// Triangle counts are in the hundreds for a scene of primitives, which is
+/// nothing next to what the UI itself submits.
+fn viewport3D(
+    ed: *Editor,
+    wd: *dvui.WidgetData,
+    rect: dvui.Rect.Physical,
+    viewport: Vec2,
+    scale: f32,
+) Allocator.Error!void {
+    handleViewport3DInput(ed, wd, rect, viewport, scale);
+
+    const camera = ed.orbit.camera();
+    try ed.draw_list_3d.build(ed.gpa, ed.world, camera, viewport);
+
+    drawGround3D(ed, camera, rect, viewport, scale);
+    try buildFacets(ed, camera, viewport);
+
+    // Painter's algorithm: back to front, per triangle. Exact for separated
+    // convex shapes and wrong for interpenetrating ones, which is the trade a
+    // preview without a depth buffer has to make. The runtime has real depth
+    // testing; this is for aiming a mouse at something.
+    std.mem.sort(Facet, ed.facets.items, {}, farthestFirst);
+    for (ed.facets.items) |facet| {
+        fillQuad(.{ facet.points[0], facet.points[1], facet.points[2], facet.points[2] }, rect, scale, facet.color);
+    }
+
+    outlineSelection3D(ed, camera, rect, viewport, scale);
+    drawGizmo3D(ed, camera, rect, viewport, scale);
+
+    dvui.label(@src(), "{d} drawn, {d} culled   3D", .{
+        ed.draw_list_3d.draws.items.len,
+        ed.draw_list_3d.culled,
+    }, .{ .font = captionFont(), .color_text = .{ .r = 0x99, .g = 0x99, .b = 0xa0 } });
+}
+
+/// View-space z is negative in front of the camera, so the farthest triangle
+/// has the *smallest* z. Sorting the other way draws near before far and lets
+/// distant geometry paint over what is in front of it.
+fn farthestFirst(_: void, a: Facet, b: Facet) bool {
+    return a.depth < b.depth;
+}
+
+/// Projects every mesh's triangles, culling back faces and anything behind the
+/// camera.
+fn buildFacets(ed: *Editor, camera: render3d.Camera3D, viewport: Vec2) Allocator.Error!void {
+    ed.facets.clearRetainingCapacity();
+
+    const view = camera.view();
+    const vp = camera.viewProjection(viewport);
+
+    for (ed.draw_list_3d.draws.items) |draw| {
+        const geometry = render3d.geometryFor(draw.mesh);
+
+        var i: usize = 0;
+        while (i < geometry.indices.len) : (i += 3) {
+            var world: [3]strata.math.Vec3 = undefined;
+            var behind = false;
+            var screen: [3]Vec2 = undefined;
+            var depth: f32 = std.math.inf(f32);
+
+            for (0..3) |k| {
+                const v = geometry.vertices[geometry.indices[i + k]];
+                const local: strata.math.Vec3 = .init(v.position[0], v.position[1], v.position[2]);
+                world[k] = transformPoint(draw.model, local);
+
+                const clip = vp.mulVec4(.{ .x = world[k].x, .y = world[k].y, .z = world[k].z, .w = 1 });
+                // Any vertex behind the camera drops the whole triangle.
+                // Clipping it properly is a rasteriser's job; skipping it
+                // costs a sliver of geometry at the very edge of the view.
+                if (clip.w <= 1e-4) {
+                    behind = true;
+                    break;
+                }
+                screen[k] = .{
+                    .x = (clip.x / clip.w * 0.5 + 0.5) * viewport.x,
+                    .y = (0.5 - clip.y / clip.w * 0.5) * viewport.y,
+                };
+                const view_point = view.mulVec4(.{ .x = world[k].x, .y = world[k].y, .z = world[k].z, .w = 1 });
+                // The farthest vertex rather than the centroid. A ground plane
+                // spans near to far in one triangle, and its centroid sorts it
+                // in front of everything standing on it; its farthest corner
+                // sorts it behind, which is what a floor should be.
+                depth = @min(depth, view_point.z);
+            }
+            if (behind) continue;
+
+            // Back-face cull in screen space: a triangle wound clockwise on
+            // screen is facing away. Cheaper than a normal-versus-view test
+            // and it uses the projection that was already computed.
+            const ax = screen[1].x - screen[0].x;
+            const ay = screen[1].y - screen[0].y;
+            const bx = screen[2].x - screen[0].x;
+            const by = screen[2].y - screen[0].y;
+            // Screen y grows downward, which mirrors the winding: a triangle
+            // that faces the camera comes out clockwise here, and a clockwise
+            // triangle in this coordinate system has a negative cross product.
+            if (ax * by - ay * bx >= 0) continue;
+
+            const normal = normalOf(draw, geometry.vertices[geometry.indices[i]]);
+            try ed.facets.append(ed.gpa, .{
+                .points = screen,
+                // View z is negative in front of the camera, so a smaller
+                // number is farther away.
+                .depth = depth,
+                .color = shade(draw.color, normal),
+            });
+        }
+    }
+}
+
+fn transformPoint(m: strata.math.Mat4, p: strata.math.Vec3) strata.math.Vec3 {
+    const v = m.mulVec4(.{ .x = p.x, .y = p.y, .z = p.z, .w = 1 });
+    return .init(v.x, v.y, v.z);
+}
+
+fn normalOf(draw: render3d.Draw, vertex: strata.render3d.mesh.Vertex) strata.math.Vec3 {
+    const local: strata.math.Vec3 = .init(vertex.normal[0], vertex.normal[1], vertex.normal[2]);
+    return draw.normal.mulVec(local).normalized();
+}
+
+/// The same lighting the mesh shader uses, so the editor and the game agree
+/// about what a surface looks like.
+fn shade(color: strata.math.Color, normal: strata.math.Vec3) dvui.Color {
+    const light: strata.math.Vec3 = comptime blk: {
+        const d = strata.math.Vec3.init(-0.4, -1.0, -0.55);
+        const len = @sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+        break :blk .init(-d.x / len, -d.y / len, -d.z / len);
+    };
+
+    const diffuse = @max(normal.dot(light), 0);
+    const fill = @max(normal.y, 0) * 0.12;
+    const amount = 0.28 + diffuse * 0.85 + fill;
+
+    return .{
+        .r = channel(color.r * amount),
+        .g = channel(color.g * amount),
+        .b = channel(color.b * amount),
+        .a = channel(color.a),
+    };
+}
+
+/// A horizon grid on the y=0 plane, so the ground is findable and the scale is
+/// readable at a glance.
+fn drawGround3D(
+    ed: *Editor,
+    camera: render3d.Camera3D,
+    rect: dvui.Rect.Physical,
+    viewport: Vec2,
+    scale: f32,
+) void {
+    const vp = camera.viewProjection(viewport);
+    const extent: f32 = 20;
+    const faint: dvui.Color = .{ .r = 0x3a, .g = 0x3a, .b = 0x42 };
+    const axis_x: dvui.Color = .{ .r = 0x7a, .g = 0x3a, .b = 0x3a };
+    const axis_z: dvui.Color = .{ .r = 0x3a, .g = 0x5a, .b = 0x7a };
+
+    var i: i32 = -@as(i32, @intFromFloat(extent));
+    while (i <= @as(i32, @intFromFloat(extent))) : (i += 1) {
+        const t: f32 = @floatFromInt(i);
+        drawLine3D(vp, .init(t, 0, -extent), .init(t, 0, extent), if (i == 0) axis_z else faint, rect, viewport, scale);
+        drawLine3D(vp, .init(-extent, 0, t), .init(extent, 0, t), if (i == 0) axis_x else faint, rect, viewport, scale);
+    }
+    _ = ed;
+}
+
+/// Projects a world-space segment and draws it, or drops it if either end is
+/// behind the camera.
+fn drawLine3D(
+    vp: strata.math.Mat4,
+    a: strata.math.Vec3,
+    b: strata.math.Vec3,
+    color: dvui.Color,
+    rect: dvui.Rect.Physical,
+    viewport: Vec2,
+    scale: f32,
+) void {
+    const pa = projectToViewport(vp, a, viewport) orelse return;
+    const pb = projectToViewport(vp, b, viewport) orelse return;
+    fillLine(pa, pb, 1, rect, scale, color);
+}
+
+fn projectToViewport(vp: strata.math.Mat4, p: strata.math.Vec3, viewport: Vec2) ?Vec2 {
+    const clip = vp.mulVec4(.{ .x = p.x, .y = p.y, .z = p.z, .w = 1 });
+    if (clip.w <= 1e-4) return null;
+    return .{
+        .x = (clip.x / clip.w * 0.5 + 0.5) * viewport.x,
+        .y = (0.5 - clip.y / clip.w * 0.5) * viewport.y,
+    };
 }
 
 fn channel(v: f32) u8 {
@@ -1097,6 +1689,8 @@ fn applyMove(ed: *Editor, point: Vec2, viewport: Vec2) void {
         .free => {},
         .x => delta.y = 0,
         .y => delta.x = 0,
+        // A 2D drag has no third axis; the 3D viewport handles its own.
+        .z => return,
     }
 
     // The delta is in world space and position is local, so it goes through
@@ -1113,11 +1707,23 @@ fn finishMove(ed: *Editor) void {
     if (!drag.moved) return;
 
     const e = ed.doc.entityOf(drag.id) orelse return;
+
+    // Whichever viewport ran the drag left its result in the matching
+    // transform, so the commit follows the component rather than a mode flag.
+    if (ed.world.get(strata.scene.Transform3D, e)) |transform| {
+        const final = transform.position;
+        // Put the original back first, so the document records the move the
+        // user actually made rather than a no-op from the dragged value to
+        // itself.
+        transform.position = drag.start3d;
+        ed.doc.setField(drag.id, "transform3d", "position", .tuple3(final.x, final.y, final.z)) catch {
+            transform.position = final;
+        };
+        return;
+    }
+
     const transform = ed.world.get(strata.scene.Transform2D, e) orelse return;
     const final = transform.position;
-
-    // Put the original back first, so the document records the move the user
-    // actually made rather than a no-op from the dragged value to itself.
     transform.position = drag.start;
     ed.doc.setField(drag.id, "transform2d", "position", .tuple2(final.x, final.y)) catch {
         transform.position = final;
@@ -1212,6 +1818,7 @@ fn drawGizmo(ed: *Editor, rect: dvui.Rect.Physical, viewport: Vec2, scale: f32) 
 
 const pan_drag = "strata.viewport.pan";
 const move_drag = "strata.viewport.move";
+const orbit_drag = "strata.viewport.orbit";
 
 fn outputPanel(ed: *Editor) Allocator.Error!void {
     var scroll = dvui.scrollArea(@src(), .{}, .{ .expand = .both });

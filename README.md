@@ -348,11 +348,7 @@ Lighting is one fixed directional light plus ambient and a weak upward
 fill. Not a lighting system — enough to make a surface's orientation
 readable, which is the difference between a cube and a hexagon.
 
-**Known limitation.** The editor viewport is 2D only. It lists Node3D and
-MeshInstance3D in the tree and edits them in the inspector, but does not
-draw them: the viewport composites through dvui, and a 3D pass there needs
-its own render target rather than a share of the 2D one. The runtime
-renders 3D; the editor does not yet show it.
+The editor draws the same scene, by a different route — see below.
 
 ## | Runtime
 
@@ -493,6 +489,58 @@ rotated or scaled node moves it at the wrong angle and the wrong speed.
 Gizmo handles are sized in screen pixels rather than world units, so they
 stay usable at any zoom — a gizmo that shrinks to nothing when you zoom
 out is useless exactly when you need it.
+
+## | The 3D viewport
+
+The editor shows 3D, but not through the SDL_GPU path the runtime uses.
+dvui owns the GPU device in the editor, and borrowing it for a second
+pipeline with its own depth attachment is a lot of plumbing for a preview.
+So the editor projects and shades triangles on the CPU and hands them to
+dvui to fill. A scene of primitives is a few hundred triangles, which is
+nothing next to what the UI itself submits every frame.
+
+Shading uses the same formula as the mesh shader, so the editor and the
+game agree about what a surface looks like. Visibility is painter's
+algorithm — sort back to front, draw in order — with two details that are
+easy to get backwards and were:
+
+- View-space z is *negative* in front of the camera, so the farthest
+  triangle has the smallest z. Sorting the other way lets distant geometry
+  paint over what is in front of it.
+- Triangles sort by their farthest vertex, not their centroid. A ground
+  plane spans near to far in a single triangle, and its centroid sorts it
+  in front of everything standing on it.
+
+It is still painter's algorithm: interpenetrating shapes will sort wrong,
+and there is no depth buffer to appeal to. The runtime has real depth
+testing; this is for aiming a mouse at something.
+
+Which viewport appears is decided by whether the scene has any mesh, not
+by a mode toggle, so a 3D scene never opens into a viewport that cannot
+show it.
+
+**Picking.** 2D picking tests screen-space quads because the draw list is
+already in screen space. 3D has no such shortcut — the projection happens
+on the GPU — so it runs the other way: unproject the cursor into a world
+ray and intersect. The ray is built from the camera basis rather than by
+inverting the projection, since the basis is already orthonormal and an
+inverted projection is easy to get subtly wrong in a way that only shows
+off-centre. Intersection is a slab test against the unit cube every
+primitive fits inside, in the box's own space. A sphere picked by its
+bounding box is slightly generous at the corners; being able to click a
+shape beats being able to click precisely past it.
+
+**Moving.** A free drag slides along a plane facing the camera; an axis
+drag slides along a plane containing that axis and facing the camera as
+much as it can. Dragging along an axis you are looking straight down has
+no good answer, and this degrades to "barely moves" rather than "flies
+away". Both are the same plane intersection, which is why they share a
+code path.
+
+The camera orbits rather than flies. A fly camera is better for walking a
+level and worse for everything else an editor does, and it needs movement
+keys that would collide with the ones a game is being built around. Zoom
+is multiplicative so a step feels the same close up and far away.
 
 ## | Assets
 
