@@ -56,6 +56,10 @@ pub const Sprite2D = struct {
 /// anywhere, so nothing downstream may assume they are axis-aligned.
 pub const Quad = struct {
     corners: [4]Vec2,
+    /// Which node drew this. Carried so the editor can hit-test the picture
+    /// rather than re-deriving screen bounds from the world, which would mean
+    /// two implementations of the same projection that can disagree.
+    entity: Entity = .none,
     color: Color,
     /// `.none` draws a solid colour. A backend resolves this to its own
     /// texture object; the draw list stays free of GPU handles so both
@@ -165,6 +169,26 @@ pub fn activeCamera(world: *const World) ?Camera2D {
 
 /// Answers "how big is this texture", so a sprite that did not specify a size
 /// can use the image's own. Supplied by whoever owns the loaded textures.
+/// Whether a convex quad contains a point.
+///
+/// Sign of the cross product against each edge: inside means the point is on
+/// the same side of all four. Works for a rotated or scaled quad, which an
+/// axis-aligned bounds test would not.
+fn containsPoint(corners: [4]Vec2, point: Vec2) bool {
+    var positive = false;
+    var negative = false;
+    for (corners, 0..) |a, i| {
+        const b = corners[(i + 1) % 4];
+        const cross = (b.x - a.x) * (point.y - a.y) - (b.y - a.y) * (point.x - a.x);
+        if (cross > 0) positive = true;
+        if (cross < 0) negative = true;
+        // A point exactly on an edge counts as inside, so clicking a border
+        // is not a miss.
+        if (positive and negative) return false;
+    }
+    return true;
+}
+
 pub const TextureSizes = struct {
     ctx: ?*anyopaque = null,
     lookup: *const fn (ctx: ?*anyopaque, id: AssetId) ?Vec2,
@@ -186,6 +210,22 @@ pub const DrawList = struct {
     culled: usize = 0,
 
     pub const empty: DrawList = .{};
+
+    /// The node drawn nearest the front at `point`, in the same screen space
+    /// the quads are in.
+    ///
+    /// Back to front, because later quads are drawn over earlier ones and a
+    /// click should hit what the eye sees.
+    pub fn pick(self: *const DrawList, point: Vec2) Entity {
+        var i = self.quads.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (containsPoint(self.quads.items[i].corners, point)) {
+                return self.quads.items[i].entity;
+            }
+        }
+        return .none;
+    }
 
     pub fn deinit(self: *DrawList, gpa: Allocator) void {
         self.quads.deinit(gpa);
@@ -262,7 +302,7 @@ pub const DrawList = struct {
             .{ .x = -half.x, .y = half.y },
         };
 
-        var quad: Quad = .{ .corners = undefined, .color = color, .texture = texture };
+        var quad: Quad = .{ .corners = undefined, .color = color, .texture = texture, .entity = e };
         for (local, 0..) |corner, i| {
             quad.corners[i] = camera.worldToScreen(transform.world.xform(corner), viewport);
         }
@@ -481,4 +521,64 @@ test "rebuilding does not accumulate" {
     const viewport: Vec2 = .{ .x = 800, .y = 600 };
     for (0..5) |_| try list.build(testing.allocator, &f.world, .{}, viewport);
     try testing.expectEqual(@as(usize, 1), list.quads.items.len);
+}
+
+test "picking finds the node under a point" {
+    const gpa = testing.allocator;
+    var fixture: Fixture = .init(gpa);
+    defer fixture.deinit();
+
+    const left = try fixture.rect(.none, .init(-100, 0), .init(50, 50));
+    const right = try fixture.rect(.none, .init(100, 0), .init(50, 50));
+    try fixture.propagate();
+
+    var list: DrawList = .empty;
+    defer list.deinit(gpa);
+    const viewport: Vec2 = .init(800, 600);
+    try list.build(gpa, &fixture.world, .{}, viewport);
+
+    // Screen centre is world origin, so the two sit either side of it.
+    try testing.expectEqual(left, list.pick(.init(300, 300)));
+    try testing.expectEqual(right, list.pick(.init(500, 300)));
+    // Empty space is nothing, not the nearest thing.
+    try testing.expectEqual(Entity.none, list.pick(.init(400, 300)));
+    try testing.expectEqual(Entity.none, list.pick(.init(10, 10)));
+}
+
+test "picking returns the node in front" {
+    const gpa = testing.allocator;
+    var fixture: Fixture = .init(gpa);
+    defer fixture.deinit();
+
+    // Same place, so only draw order can decide. Later wins, because that is
+    // what is visible.
+    _ = try fixture.rect(.none, .init(0, 0), .init(100, 100));
+    const front = try fixture.rect(.none, .init(0, 0), .init(100, 100));
+    try fixture.propagate();
+
+    var list: DrawList = .empty;
+    defer list.deinit(gpa);
+    try list.build(gpa, &fixture.world, .{}, .init(800, 600));
+
+    try testing.expectEqual(front, list.pick(.init(400, 300)));
+}
+
+test "picking respects rotation" {
+    const gpa = testing.allocator;
+    var fixture: Fixture = .init(gpa);
+    defer fixture.deinit();
+
+    const e = try fixture.rect(.none, .init(0, 0), .init(200, 40));
+    fixture.world.get(Transform2D, e).?.rotation = std.math.pi / 2.0;
+    try fixture.propagate();
+
+    var list: DrawList = .empty;
+    defer list.deinit(gpa);
+    try list.build(gpa, &fixture.world, .{}, .init(800, 600));
+
+    // Turned a quarter turn, so it is now tall and thin: a point above the
+    // centre hits, one to the side does not. An axis-aligned bounds test
+    // would get both wrong.
+    try testing.expectEqual(e, list.pick(.init(400, 380)));
+    try testing.expectEqual(Entity.none, list.pick(.init(480, 300)));
 }

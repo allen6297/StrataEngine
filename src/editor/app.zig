@@ -38,6 +38,9 @@ pub const Options = struct {
     /// Write the last frame to this path as a BMP. Same purpose as `dump_ui`:
     /// checking the editor without a person in front of it.
     screenshot: ?[]const u8 = null,
+    /// Inject one Ctrl+Z. For checking that a scripted edit is a single undo
+    /// entry rather than one per frame it took.
+    scripted_undo: bool = false,
     /// Scene file to open. Without one the editor starts on a bare root.
     open: ?[]const u8 = null,
     /// Drag the Nth visible tree row onto the Mth, as `.{ from, to }`. Injects
@@ -169,6 +172,10 @@ pub fn run(gpa: Allocator, options: Options) !void {
         // Late enough to land after a scripted drag has completed.
         if (options.scripted_drag_px) |p| {
             try replayDrag(&win, .{ .x = p[0], .y = p[1] }, .{ .x = p[2], .y = p[3] }, frames);
+        }
+        // Before the scripted save, so the saved file shows the undone state.
+        if (options.scripted_undo and frames == 7) {
+            _ = try win.addEventKey(.{ .code = .z, .action = .down, .mod = .lcontrol });
         }
         if (options.scripted_save and frames == 8) {
             _ = try win.addEventKey(.{ .code = .s, .action = .down, .mod = .lcontrol });

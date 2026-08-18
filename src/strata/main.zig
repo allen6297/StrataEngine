@@ -19,6 +19,7 @@ const Options = struct {
     bundle: bool = false,
     scripted_drag: ?[2]u32 = null,
     scripted_save: bool = false,
+    scripted_undo: bool = false,
     scripted_drag_px: ?[4]f32 = null,
 };
 
@@ -62,6 +63,8 @@ pub fn main(init: std.process.Init) !void {
             options.scripted_drag_px = pts;
         } else if (std.mem.eql(u8, arg, "--save-now")) {
             options.scripted_save = true;
+        } else if (std.mem.eql(u8, arg, "--undo-now")) {
+            options.scripted_undo = true;
         } else if (std.mem.eql(u8, arg, "--bundle")) {
             options.bundle = true;
         } else if (std.mem.eql(u8, arg, "--no-sign")) {
@@ -125,6 +128,7 @@ pub fn main(init: std.process.Init) !void {
             .open = options.open,
             .scripted_drag = options.scripted_drag,
             .scripted_save = options.scripted_save,
+            .scripted_undo = options.scripted_undo,
             .scripted_drag_px = options.scripted_drag_px,
         });
         if (options.dump_ui) try stdout.flush();

@@ -413,6 +413,36 @@ The screenshot is taken between rendering and presenting. Reading pixels
 back afterwards returns whatever the buffer swap left behind, which is
 either the previous frame or nothing at all.
 
+## | Viewport editing
+
+Click a node to select it, drag it to move it, and drag the red or green
+handle to constrain the move to one axis. Middle or right drag pans; so
+does a left drag on empty space, because reserving pan to the middle
+button alone makes the viewport feel stuck on a trackpad.
+
+Hit-testing runs against the draw list rather than against the world. The
+quads are already in screen space with the camera applied, so picking what
+is drawn means there is one projection rather than two that can disagree.
+Each quad carries the node that drew it, testing is a cross-product sign
+check so a rotated quad picks correctly, and the search runs back to front
+so a click hits what the eye sees.
+
+A drag writes straight into the world for live feedback and becomes a
+single document edit on release — the original value is put back first, so
+what gets recorded is the move that was made rather than a no-op from the
+dragged value to itself. Going through the document every motion event
+would instead push one undo entry per frame the drag lasted.
+
+Position is driven by where the pointer is, not by accumulated deltas. A
+delta chain drifts and loses whatever motion happened while a frame was
+busy. The delta is in world space and position is local, so it passes
+through the parent's inverse basis; without that, dragging a child of a
+rotated or scaled node moves it at the wrong angle and the wrong speed.
+
+Gizmo handles are sized in screen pixels rather than world units, so they
+stay usable at any zoom — a gizmo that shrinks to nothing when you zoom
+out is useless exactly when you need it.
+
 ## | Assets
 
 Scanning the project directory mints an ID for anything with a recognised

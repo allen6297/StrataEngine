@@ -38,6 +38,30 @@ const Vec2 = strata.math.Vec2;
 
 const indent_per_level = 14;
 
+/// Which directions a viewport move is allowed in.
+const Axis = enum { free, x, y };
+
+const ViewportDrag = struct {
+    id: NodeId,
+    /// Local position when the drag began — the value undo restores.
+    start: Vec2,
+    /// World position of the pointer when the drag began, so the node does
+    /// not jump to the cursor on the first motion event.
+    grab: Vec2,
+    axis: Axis,
+    /// Set once the pointer has actually moved. A press that never moves is a
+    /// selection, not a zero-length move nobody asked to undo.
+    moved: bool = false,
+};
+
+/// Length of a gizmo axis handle, in screen pixels.
+///
+/// Screen rather than world, so the handles stay the same size at any zoom —
+/// a gizmo that shrinks to nothing when you zoom out is unusable exactly when
+/// you need it.
+const gizmo_length = 56;
+const gizmo_grab = 10;
+
 /// Names this drag so a tree drag cannot be confused with any other dvui drag.
 const drag_name = "strata.tree.node";
 
@@ -102,6 +126,12 @@ pub const Editor = struct {
     /// frame that produced them.
     log_arena: std.heap.ArenaAllocator,
     messages: std.ArrayList([]const u8) = .empty,
+
+    /// A node being moved in the viewport, and where it started. The start is
+    /// kept so the whole drag becomes one undo entry rather than one per
+    /// frame: the live value is written straight to the world, and the real
+    /// edit is applied once on release.
+    moving: ?ViewportDrag = null,
 
     /// Node being dragged, once the pointer has actually moved. Null while a
     /// press might still turn out to be a plain click.
@@ -714,6 +744,7 @@ fn viewportPanel(ed: *Editor) Allocator.Error!void {
     }
 
     outlineSelection(ed, rect, viewport, scale);
+    drawGizmo(ed, rect, viewport, scale);
 
     dvui.label(@src(), "{d} drawn, {d} culled   zoom {d:.2}", .{
         ed.draw_list.quads.items.len,
@@ -875,8 +906,11 @@ fn outlineSelection(ed: *Editor, rect: dvui.Rect.Physical, viewport: Vec2, scale
     }
 }
 
-/// Drag to pan, wheel to zoom. Zoom anchors on the cursor, so the point under
-/// it stays put.
+/// Click to select, drag to move, middle or right drag to pan, wheel to zoom.
+///
+/// Left-drag on empty space pans too. Reserving pan to the middle button
+/// alone would be more consistent, but it makes the viewport feel stuck for
+/// anyone on a trackpad.
 fn handleViewportInput(
     ed: *Editor,
     wd: *dvui.WidgetData,
@@ -901,10 +935,32 @@ fn handleViewportInput(
                 if (!me.button.pointer()) continue;
                 event.handle(@src(), wd);
                 dvui.captureMouse(wd, event.num);
-                dvui.dragPreStart(me.button, me.p, .{ .name = pan_drag, .cursor = .arrow_all });
+
+                // Middle and right always pan, so a node can be reached even
+                // when something is sitting on top of it.
+                if (me.button != .left) {
+                    dvui.dragPreStart(me.button, me.p, .{ .name = pan_drag, .cursor = .arrow_all });
+                    continue;
+                }
+
+                if (beginMove(ed, local, viewport)) {
+                    dvui.dragPreStart(me.button, me.p, .{ .name = move_drag, .cursor = .arrow_all });
+                } else {
+                    dvui.dragPreStart(me.button, me.p, .{ .name = pan_drag, .cursor = .arrow_all });
+                }
             },
             .motion => {
                 if (!dvui.captured(wd.id)) continue;
+
+                if (dvui.dragging(me.p, move_drag)) |_| {
+                    event.handle(@src(), wd);
+                    // Driven by where the pointer is, not by accumulated
+                    // deltas: a delta chain drifts, and drops whatever motion
+                    // happened while the frame was busy.
+                    applyMove(ed, local, viewport);
+                    continue;
+                }
+
                 if (dvui.dragging(me.p, pan_drag)) |delta| {
                     event.handle(@src(), wd);
                     // Drag moves the world with the cursor, so the camera moves
@@ -921,6 +977,7 @@ fn handleViewportInput(
                 event.handle(@src(), wd);
                 dvui.captureMouse(null, event.num);
                 dvui.dragEnd();
+                finishMove(ed);
             },
             .wheel_y => {
                 event.handle(@src(), wd);
@@ -932,7 +989,169 @@ fn handleViewportInput(
     }
 }
 
+/// Selects whatever is under the pointer and arms a move. Returns false when
+/// there is nothing there, which is the caller's cue to pan instead.
+fn beginMove(ed: *Editor, point: Vec2, viewport: Vec2) bool {
+    // A gizmo handle is checked before the picture, so grabbing an axis is
+    // not stolen by whatever happens to be drawn underneath it.
+    if (gizmoAxisAt(ed, point, viewport)) |axis| {
+        return arm(ed, ed.selected, point, viewport, axis);
+    }
+
+    const hit = ed.draw_list.pick(point);
+    if (hit == .none) {
+        ed.selected = .none;
+        return false;
+    }
+
+    const id = ed.doc.idOf(hit);
+    ed.selected = id;
+    revealAncestors(ed, id);
+    return arm(ed, id, point, viewport, .free);
+}
+
+fn arm(ed: *Editor, id: NodeId, point: Vec2, viewport: Vec2, axis: Axis) bool {
+    const e = ed.doc.entityOf(id) orelse return false;
+    const transform = ed.world.get(strata.scene.Transform2D, e) orelse return false;
+
+    ed.moving = .{
+        .id = id,
+        .start = transform.position,
+        .grab = ed.camera.screenToWorld(point, viewport),
+        .axis = axis,
+    };
+    return true;
+}
+
+/// Writes the dragged position straight into the world.
+///
+/// Not through the document: that would push an undo entry per motion event.
+/// The real edit happens once, on release.
+fn applyMove(ed: *Editor, point: Vec2, viewport: Vec2) void {
+    const drag = &(ed.moving orelse return);
+    const e = ed.doc.entityOf(drag.id) orelse return;
+    const transform = ed.world.get(strata.scene.Transform2D, e) orelse return;
+
+    var delta = ed.camera.screenToWorld(point, viewport).sub(drag.grab);
+    switch (drag.axis) {
+        .free => {},
+        .x => delta.y = 0,
+        .y => delta.x = 0,
+    }
+
+    // The delta is in world space and position is local, so it goes through
+    // the parent's inverse basis — dragging a child of a rotated or scaled
+    // node otherwise moves it at the wrong angle and the wrong speed.
+    transform.position = drag.start.add(parentBasis(ed, e).inverse().basisXform(delta));
+    drag.moved = true;
+}
+
+/// Turns the finished drag into a single undoable edit.
+fn finishMove(ed: *Editor) void {
+    const drag = ed.moving orelse return;
+    ed.moving = null;
+    if (!drag.moved) return;
+
+    const e = ed.doc.entityOf(drag.id) orelse return;
+    const transform = ed.world.get(strata.scene.Transform2D, e) orelse return;
+    const final = transform.position;
+
+    // Put the original back first, so the document records the move the user
+    // actually made rather than a no-op from the dragged value to itself.
+    transform.position = drag.start;
+    ed.doc.setField(drag.id, "transform2d", "position", .tuple2(final.x, final.y)) catch {
+        transform.position = final;
+    };
+}
+
+/// The world basis a node's local position is expressed in.
+fn parentBasis(ed: *Editor, e: Entity) strata.math.Affine2D {
+    const node = ed.world.get(strata.scene.Node, e) orelse return .identity;
+    if (node.parent == .none) return .identity;
+    const parent = ed.world.get(strata.scene.Transform2D, node.parent) orelse return .identity;
+    return parent.world;
+}
+
+/// Expands the tree rows above `id`, so selecting in the viewport scrolls the
+/// matching row into view rather than leaving it hidden inside a collapsed
+/// branch.
+fn revealAncestors(ed: *Editor, id: NodeId) void {
+    const e = ed.doc.entityOf(id) orelse return;
+    var walk = ed.world.get(strata.scene.Node, e);
+    while (walk) |node| {
+        if (node.parent == .none) break;
+        ed.expanded.put(ed.gpa, ed.doc.idOf(node.parent), {}) catch return;
+        walk = ed.world.get(strata.scene.Node, node.parent);
+    }
+}
+
+/// Which gizmo handle is under the pointer, if any.
+fn gizmoAxisAt(ed: *Editor, point: Vec2, viewport: Vec2) ?Axis {
+    const origin = gizmoOrigin(ed, viewport) orelse return null;
+
+    // X first, arbitrarily but consistently: the two handles only overlap at
+    // the origin, where either answer is as good.
+    if (nearSegment(point, origin, origin.add(.init(gizmo_length, 0)))) return .x;
+    if (nearSegment(point, origin, origin.add(.init(0, gizmo_length)))) return .y;
+    return null;
+}
+
+fn gizmoOrigin(ed: *Editor, viewport: Vec2) ?Vec2 {
+    const e = ed.doc.entityOf(ed.selected) orelse return null;
+    const transform = ed.world.get(strata.scene.Transform2D, e) orelse return null;
+    return ed.camera.worldToScreen(transform.world.origin, viewport);
+}
+
+/// Whether `point` is within grab distance of the segment `a`-`b`.
+fn nearSegment(point: Vec2, a: Vec2, b: Vec2) bool {
+    const ab = b.sub(a);
+    const length_squared = ab.x * ab.x + ab.y * ab.y;
+    if (length_squared == 0) return false;
+
+    const ap = point.sub(a);
+    const t = std.math.clamp((ap.x * ab.x + ap.y * ab.y) / length_squared, 0, 1);
+    const closest = a.add(ab.scaled(t));
+    const dx = point.x - closest.x;
+    const dy = point.y - closest.y;
+    return dx * dx + dy * dy <= gizmo_grab * gizmo_grab;
+}
+
+/// Draws the move gizmo on the selected node.
+fn drawGizmo(ed: *Editor, rect: dvui.Rect.Physical, viewport: Vec2, scale: f32) void {
+    const origin = gizmoOrigin(ed, viewport) orelse return;
+
+    const x_end = origin.add(.init(gizmo_length, 0));
+    const y_end = origin.add(.init(0, gizmo_length));
+
+    // Red for x and green for y, which is the convention every other tool
+    // uses; a different one here would be a small tax on everyone.
+    const active = ed.moving;
+    const x_color: dvui.Color = if (active != null and active.?.axis == .x)
+        .{ .r = 0xff, .g = 0xd0, .b = 0x60 }
+    else
+        .{ .r = 0xe0, .g = 0x50, .b = 0x50 };
+    const y_color: dvui.Color = if (active != null and active.?.axis == .y)
+        .{ .r = 0xff, .g = 0xd0, .b = 0x60 }
+    else
+        .{ .r = 0x50, .g = 0xd0, .b = 0x60 };
+
+    fillLine(origin, x_end, 3, rect, scale, x_color);
+    fillLine(origin, y_end, 3, rect, scale, y_color);
+
+    // A square cap on each, big enough to aim at.
+    for ([_]struct { Vec2, dvui.Color }{ .{ x_end, x_color }, .{ y_end, y_color } }) |cap| {
+        const h = 5;
+        fillQuad(.{
+            cap[0].add(.init(-h, -h)),
+            cap[0].add(.init(h, -h)),
+            cap[0].add(.init(h, h)),
+            cap[0].add(.init(-h, h)),
+        }, rect, scale, cap[1]);
+    }
+}
+
 const pan_drag = "strata.viewport.pan";
+const move_drag = "strata.viewport.move";
 
 fn outputPanel(ed: *Editor) Allocator.Error!void {
     var scroll = dvui.scrollArea(@src(), .{}, .{ .expand = .both });
