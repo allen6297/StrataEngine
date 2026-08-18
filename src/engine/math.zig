@@ -65,6 +65,14 @@ pub const Vec3 = struct {
         return a.x * b.x + a.y * b.y + a.z * b.z;
     }
 
+    pub fn cross(a: Vec3, b: Vec3) Vec3 {
+        return .{
+            .x = a.y * b.z - a.z * b.y,
+            .y = a.z * b.x - a.x * b.z,
+            .z = a.x * b.y - a.y * b.x,
+        };
+    }
+
     pub fn length(v: Vec3) f32 {
         return @sqrt(v.dot(v));
     }
@@ -79,6 +87,15 @@ pub const Vec3 = struct {
             @abs(a.y - b.y) <= tol and
             @abs(a.z - b.z) <= tol;
     }
+};
+
+/// Only used where a 4x4 matrix needs a column; there is no vector algebra on
+/// it, because nothing in the engine works in four dimensions.
+pub const Vec4 = struct {
+    x: f32 = 0,
+    y: f32 = 0,
+    z: f32 = 0,
+    w: f32 = 0,
 };
 
 pub const Quat = struct {
@@ -242,6 +259,119 @@ pub const Affine2D = struct {
 };
 
 /// A 3D affine transform: a 3x3 basis plus a translation.
+/// A 4x4 matrix, column-major, for projection and the view chain.
+///
+/// Separate from `Affine3D` on purpose: an affine transform cannot express a
+/// perspective divide, and widening every transform to 4x4 to accommodate the
+/// one place that needs it would cost a row of arithmetic everywhere else.
+pub const Mat4 = struct {
+    /// Columns, so `c3` is the translation. Matches what the GPU expects, so
+    /// uploading is a memcpy rather than a transpose.
+    c0: Vec4 = .{ .x = 1 },
+    c1: Vec4 = .{ .y = 1 },
+    c2: Vec4 = .{ .z = 1 },
+    c3: Vec4 = .{ .w = 1 },
+
+    pub const identity: Mat4 = .{};
+
+    pub fn fromAffine(t: Affine3D) Mat4 {
+        return .{
+            .c0 = .{ .x = t.basis.c0.x, .y = t.basis.c0.y, .z = t.basis.c0.z, .w = 0 },
+            .c1 = .{ .x = t.basis.c1.x, .y = t.basis.c1.y, .z = t.basis.c1.z, .w = 0 },
+            .c2 = .{ .x = t.basis.c2.x, .y = t.basis.c2.y, .z = t.basis.c2.z, .w = 0 },
+            .c3 = .{ .x = t.origin.x, .y = t.origin.y, .z = t.origin.z, .w = 1 },
+        };
+    }
+
+    /// `a.mul(b)` is "apply b, then a", matching `Affine3D.mul`.
+    pub fn mul(a: Mat4, b: Mat4) Mat4 {
+        return .{
+            .c0 = a.mulVec4(b.c0),
+            .c1 = a.mulVec4(b.c1),
+            .c2 = a.mulVec4(b.c2),
+            .c3 = a.mulVec4(b.c3),
+        };
+    }
+
+    pub fn mulVec4(m: Mat4, v: Vec4) Vec4 {
+        return .{
+            .x = m.c0.x * v.x + m.c1.x * v.y + m.c2.x * v.z + m.c3.x * v.w,
+            .y = m.c0.y * v.x + m.c1.y * v.y + m.c2.y * v.z + m.c3.y * v.w,
+            .z = m.c0.z * v.x + m.c1.z * v.y + m.c2.z * v.z + m.c3.z * v.w,
+            .w = m.c0.w * v.x + m.c1.w * v.y + m.c2.w * v.z + m.c3.w * v.w,
+        };
+    }
+
+    /// Transforms a point and divides through by w, which is what makes the
+    /// result comparable to what the GPU rasterises.
+    pub fn project(m: Mat4, p: Vec3) Vec3 {
+        const v = m.mulVec4(.{ .x = p.x, .y = p.y, .z = p.z, .w = 1 });
+        if (v.w == 0) return .{};
+        return .init(v.x / v.w, v.y / v.w, v.z / v.w);
+    }
+
+    /// Right-handed perspective onto a [0, 1] depth range.
+    ///
+    /// Zero-to-one rather than the OpenGL -1..1, because that is what Vulkan,
+    /// Metal and D3D all use, and SDL_GPU targets those three.
+    pub fn perspective(fov_y: f32, aspect: f32, near: f32, far: f32) Mat4 {
+        const f = 1 / @tan(fov_y * 0.5);
+        return .{
+            .c0 = .{ .x = f / aspect },
+            .c1 = .{ .y = f },
+            .c2 = .{ .z = far / (near - far), .w = -1 },
+            .c3 = .{ .z = near * far / (near - far), .w = 0 },
+        };
+    }
+
+    /// A view matrix looking from `eye` at `target`.
+    ///
+    /// Right-handed, so the camera looks down its own -z. That is the
+    /// convention `perspective` above assumes, and mixing the two is the
+    /// classic way to get a scene that renders inside out.
+    pub fn lookAt(eye: Vec3, target: Vec3, up: Vec3) Mat4 {
+        const forward = target.sub(eye).normalized();
+        const right = forward.cross(up).normalized();
+        const true_up = right.cross(forward);
+
+        // The inverse of the camera's own transform, built directly: for an
+        // orthonormal basis the inverse is the transpose, and the translation
+        // is the negated dot with each axis.
+        return .{
+            .c0 = .{ .x = right.x, .y = true_up.x, .z = -forward.x, .w = 0 },
+            .c1 = .{ .x = right.y, .y = true_up.y, .z = -forward.y, .w = 0 },
+            .c2 = .{ .x = right.z, .y = true_up.z, .z = -forward.z, .w = 0 },
+            .c3 = .{
+                .x = -right.dot(eye),
+                .y = -true_up.dot(eye),
+                .z = forward.dot(eye),
+                .w = 1,
+            },
+        };
+    }
+
+    /// The inverse-transpose of the upper 3x3, for transforming normals.
+    ///
+    /// Needed because non-uniform scale skews normals: scaling a cube flat and
+    /// using the model matrix on its normals leaves them no longer
+    /// perpendicular to the surface, and the lighting goes wrong in a way that
+    /// looks like a shading bug rather than a maths one.
+    pub fn normalBasis(t: Affine3D) Mat3 {
+        const b = t.basis;
+        const det = b.c0.dot(b.c1.cross(b.c2));
+        if (@abs(det) < 1e-12) return .identity;
+        const inv = 1 / det;
+
+        // Adjugate transposed, which for a 3x3 is the cross products of the
+        // other two columns.
+        return .{
+            .c0 = b.c1.cross(b.c2).scaled(inv),
+            .c1 = b.c2.cross(b.c0).scaled(inv),
+            .c2 = b.c0.cross(b.c1).scaled(inv),
+        };
+    }
+};
+
 pub const Affine3D = struct {
     basis: Mat3 = .identity,
     origin: Vec3 = .{},
@@ -386,4 +516,97 @@ test "rotation reads back the angle a transform was built with" {
         const t: Affine2D = .fromTRS(.init(1, 2), angle, .init(3, 3));
         try std.testing.expectApproxEqAbs(angle, t.rotation(), 1e-5);
     }
+}
+
+test "perspective puts the near plane at 0 and the far plane at 1" {
+    const p: Mat4 = .perspective(std.math.pi / 3.0, 16.0 / 9.0, 0.1, 100);
+
+    // Depth is zero-to-one because that is what Vulkan, Metal and D3D use.
+    // Getting this wrong gives a scene that renders but sorts backwards.
+    try std.testing.expectApproxEqAbs(@as(f32, 0), p.project(.init(0, 0, -0.1)).z, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 1), p.project(.init(0, 0, -100)).z, 1e-3);
+
+    // Looking down -z, so the centre of the view lands at the origin of NDC.
+    const centre = p.project(.init(0, 0, -10));
+    try std.testing.expectApproxEqAbs(@as(f32, 0), centre.x, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), centre.y, 1e-5);
+}
+
+test "perspective makes distant things smaller" {
+    const p: Mat4 = .perspective(std.math.pi / 3.0, 1, 0.1, 100);
+
+    const near = p.project(.init(1, 0, -2));
+    const far = p.project(.init(1, 0, -20));
+    try std.testing.expect(@abs(far.x) < @abs(near.x));
+    // And both are on the same side, or the projection has flipped.
+    try std.testing.expect(near.x > 0 and far.x > 0);
+}
+
+test "lookAt puts the target in front of the camera" {
+    const view: Mat4 = .lookAt(.init(0, 0, 10), .zero, .init(0, 1, 0));
+
+    // Right-handed: the camera looks down its own -z, so a point it is
+    // looking at has negative z in view space. A sign error here renders the
+    // scene inside out.
+    const target = view.mulVec4(.{ .x = 0, .y = 0, .z = 0, .w = 1 });
+    try std.testing.expectApproxEqAbs(@as(f32, -10), target.z, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), target.x, 1e-4);
+
+    // Something behind the camera stays behind it.
+    const behind = view.mulVec4(.{ .x = 0, .y = 0, .z = 20, .w = 1 });
+    try std.testing.expect(behind.z > 0);
+}
+
+test "lookAt keeps up pointing up" {
+    const view: Mat4 = .lookAt(.init(0, 0, 10), .zero, .init(0, 1, 0));
+    const above = view.mulVec4(.{ .x = 0, .y = 5, .z = 0, .w = 1 });
+    try std.testing.expect(above.y > 0);
+
+    // From a rotated vantage point too, which is where a hand-built view
+    // matrix usually goes wrong.
+    const tilted: Mat4 = .lookAt(.init(7, 4, 7), .zero, .init(0, 1, 0));
+    const up_point = tilted.mulVec4(.{ .x = 0, .y = 5, .z = 0, .w = 1 });
+    try std.testing.expect(up_point.y > 0);
+}
+
+test "a view-projection round trip lands a point where it should" {
+    const view: Mat4 = .lookAt(.init(0, 0, 5), .zero, .init(0, 1, 0));
+    const proj: Mat4 = .perspective(std.math.pi / 2.0, 1, 0.1, 100);
+    const vp = proj.mul(view);
+
+    // At 90 degrees and distance 5, a point 5 up is exactly at the top edge.
+    const edge = vp.project(.init(0, 5, 0));
+    try std.testing.expectApproxEqAbs(@as(f32, 1), edge.y, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), vp.project(.zero).y, 1e-5);
+}
+
+test "the model matrix agrees with the affine it came from" {
+    const t: Affine3D = .fromTRS(.init(1, 2, 3), .identity, .init(2, 2, 2));
+    const m: Mat4 = .fromAffine(t);
+
+    // Two ways of saying the same thing; if they disagree, a mesh renders
+    // somewhere other than where physics and the editor think it is.
+    for ([_]Vec3{ .init(0, 0, 0), .init(1, 0, 0), .init(-3, 4, 5) }) |p| {
+        try std.testing.expect(m.project(p).approxEql(t.xform(p), 1e-4));
+    }
+}
+
+test "normals survive a non-uniform scale" {
+    // A box squashed flat: the surface normal must stay perpendicular to the
+    // surface, which the model matrix alone does not manage.
+    const t: Affine3D = .fromTRS(.zero, .identity, .init(1, 0.1, 1));
+    const n = Mat4.normalBasis(t);
+
+    const up = n.mulVec(.init(0, 1, 0)).normalized();
+    try std.testing.expect(up.approxEql(.init(0, 1, 0), 1e-4));
+
+    // A normal along a stretched axis stays put too.
+    const side = n.mulVec(.init(1, 0, 0)).normalized();
+    try std.testing.expect(side.approxEql(.init(1, 0, 0), 1e-4));
+}
+
+test "a degenerate basis gives identity normals rather than NaN" {
+    const flat: Affine3D = .fromTRS(.zero, .identity, .init(0, 1, 1));
+    const n = Mat4.normalBasis(flat);
+    try std.testing.expect(!std.math.isNan(n.c0.x));
 }

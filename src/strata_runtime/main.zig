@@ -475,10 +475,16 @@ pub fn main(init: std.process.Init) !void {
     var draw_list: strata.render.DrawList = .empty;
     defer draw_list.deinit(gpa);
 
+    var draw_list_3d: strata.render3d.DrawList3D = .empty;
+    defer draw_list_3d.deinit(gpa);
+
 
     // Centred on the origin, which is where a scene authored in the editor
     // viewport sits by default.
     var camera: strata.render.Camera2D = .{};
+    // Where a scene with meshes but no Camera3D is viewed from. Far enough
+    // back to see a few units of scene, which beats being inside the geometry.
+    const camera3d: strata.render3d.Camera3D = .{ .position = .init(6, 5, 9), .target = .zero };
     const clear: strata.math.Color = .{ .r = 0.06, .g = 0.06, .b = 0.08, .a = 1 };
 
     try stdout.print("strata_runtime: {s} ({s}), {d} nodes, scripting: {s}\n", .{
@@ -518,6 +524,13 @@ pub fn main(init: std.process.Init) !void {
         // A scene with a Camera2D node says where to look; one without keeps
         // the default view, so a scene is never invisible for want of a camera.
         const view = strata.render.activeCamera(&world) orelse camera;
+
+        // 3D first, then 2D on top of it. A scene with no meshes builds an
+        // empty list and the pass is skipped entirely, so 2D-only games pay
+        // nothing for this.
+        const view3d = strata.render3d.activeCamera(&world) orelse camera3d;
+        try draw_list_3d.build(gpa, &world, view3d, viewport);
+        renderer.setScene3D(&draw_list_3d, view3d);
 
         try loadPendingTextures(gpa, init.io, &renderer, &world, &library, if (mounted) |*p| p else null);
         try draw_list.buildWith(gpa, &world, view, viewport, renderer.textureSizes());

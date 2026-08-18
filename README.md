@@ -303,6 +303,57 @@ changes. `src/engine/render/shaders/compile.sh` regenerates them and
 records the toolchain (glslc, spirv-cross, dxc). DXIL is signed;
 unsigned DXIL fails D3D12 validation.
 
+## | 3D rendering
+
+Same split as 2D: a flat list of "draw this mesh with this model matrix and
+this colour", and a backend that rasterises it. What differs is where the
+projection happens. 2D projects to screen space on the CPU, because a quad
+is four points and culling wants them anyway; 3D leaves projection to the
+vertex shader, because a mesh is thousands of vertices and transforming
+them per frame would be the whole cost.
+
+`Mat4` is separate from `Affine3D` rather than replacing it. An affine
+transform cannot express a perspective divide, and widening every
+transform to 4x4 for the one place that needs it would cost a row of
+arithmetic everywhere else. Projection is right-handed onto a zero-to-one
+depth range, which is what Vulkan, Metal and D3D all use — the OpenGL
+-1..1 convention renders but sorts backwards.
+
+Normals go through the inverse-transpose of the model basis, not the model
+matrix. Non-uniform scale otherwise leaves them no longer perpendicular to
+the surface, and the lighting goes wrong in a way that reads as a shader
+bug rather than a maths one.
+
+Frustum culling tests the eight corners of the unit cube every primitive
+fits inside, in clip space rather than after the perspective divide —
+dividing by a negative w flips the comparison, so a point behind the
+camera tests as if it were in front. An instance is kept unless every
+corner is outside the same plane, which keeps a long slab that straddles
+the view rather than culling it for having no corner on screen.
+
+Meshes are built-in primitives generated at comptime, not loaded files. A
+model importer is its own pipeline — formats, materials, skinning — and
+none of it is needed to answer whether the renderer works. A scene of
+boxes shows depth, lighting and culling exactly as well as a dragon would.
+
+The 3D pass is its own pipeline rather than the 2D one with a switch: it
+needs a depth attachment, back-face culling, and a different vertex
+layout, which is most of what a pipeline is. It runs first and clears; the
+2D pass then loads and draws over it with no depth test, which is what
+makes 2D behave as an overlay rather than fighting the scene for z. A
+scene with no meshes skips the pass entirely and never allocates a depth
+buffer.
+
+Lighting is one fixed directional light plus ambient and a weak upward
+fill. Not a lighting system — enough to make a surface's orientation
+readable, which is the difference between a cube and a hexagon.
+
+**Known limitation.** The editor viewport is 2D only. It lists Node3D and
+MeshInstance3D in the tree and edits them in the inspector, but does not
+draw them: the viewport composites through dvui, and a 3D pass there needs
+its own render target rather than a share of the 2D one. The runtime
+renders 3D; the editor does not yet show it.
+
 ## | Runtime
 
 `strata_runtime` is the binary a shipped game runs on: the engine and

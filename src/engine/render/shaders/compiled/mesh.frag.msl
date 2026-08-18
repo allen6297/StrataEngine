@@ -1,0 +1,27 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct main0_out
+{
+    float4 out_color [[color(0)]];
+};
+
+struct main0_in
+{
+    float3 in_normal [[user(locn0)]];
+    float4 in_color [[user(locn1)]];
+};
+
+fragment main0_out main0(main0_in in [[stage_in]])
+{
+    main0_out out = {};
+    float3 n = fast::normalize(in.in_normal);
+    float diffuse = fast::max(dot(n, float3(0.3307592868804931640625, 0.82689821720123291015625, 0.4547940194606781005859375)), 0.0);
+    float fill = fast::max(dot(n, float3(0.0, 1.0, 0.0)), 0.0) * 0.119999997317790985107421875;
+    float light = (0.2800000011920928955078125 + (diffuse * 0.85000002384185791015625)) + fill;
+    out.out_color = float4(in.in_color.xyz * light, in.in_color.w);
+    return out;
+}
+

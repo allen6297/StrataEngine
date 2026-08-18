@@ -1,0 +1,39 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Draw
+{
+    float4x4 view_projection;
+    float4x4 model;
+    float4 normal_0;
+    float4 normal_1;
+    float4 normal_2;
+    float4 color;
+};
+
+struct main0_out
+{
+    float3 out_normal [[user(locn0)]];
+    float4 out_color [[user(locn1)]];
+    float4 gl_Position [[position]];
+};
+
+struct main0_in
+{
+    float3 in_position [[attribute(0)]];
+    float3 in_normal [[attribute(1)]];
+};
+
+vertex main0_out main0(main0_in in [[stage_in]], constant Draw& draw [[buffer(0)]])
+{
+    main0_out out = {};
+    float4 world = draw.model * float4(in.in_position, 1.0);
+    out.gl_Position = draw.view_projection * world;
+    float3x3 normal_basis = float3x3(float3(draw.normal_0.xyz), float3(draw.normal_1.xyz), float3(draw.normal_2.xyz));
+    out.out_normal = fast::normalize(normal_basis * in.in_normal);
+    out.out_color = draw.color;
+    return out;
+}
+

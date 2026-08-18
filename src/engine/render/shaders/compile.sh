@@ -10,20 +10,22 @@ set -eu
 cd "$(dirname "$0")"
 mkdir -p compiled
 
-for stage in vert:vertex frag:fragment; do
-    ext=${stage%%:*}
-    kind=${stage##*:}
-    glslc -fshader-stage="$kind" "quad.$ext" -o "compiled/quad.$ext.spv"
-    spirv-cross --msl --msl-version 20000 "compiled/quad.$ext.spv" \
-        --output "compiled/quad.$ext.msl"
-    spirv-cross --hlsl --shader-model 60 "compiled/quad.$ext.spv" \
-        --output "quad.$ext.hlsl"
-done
+for name in quad mesh; do
+    for stage in vert:vertex frag:fragment; do
+        ext=${stage%%:*}
+        kind=${stage##*:}
+        glslc -fshader-stage="$kind" "$name.$ext" -o "compiled/$name.$ext.spv"
+        spirv-cross --msl --msl-version 20000 "compiled/$name.$ext.spv" \
+            --output "compiled/$name.$ext.msl"
+        spirv-cross --hlsl --shader-model 60 "compiled/$name.$ext.spv" \
+            --output "$name.$ext.hlsl"
+    done
 
-# dxc signs the container; unsigned DXIL fails D3D12 validation.
-dxc -T vs_6_0 -E main quad.vert.hlsl -Fo compiled/quad.vert.dxil
-dxc -T ps_6_0 -E main quad.frag.hlsl -Fo compiled/quad.frag.dxil
-rm -f quad.vert.hlsl quad.frag.hlsl
+    # dxc signs the container; unsigned DXIL fails D3D12 validation.
+    dxc -T vs_6_0 -E main "$name.vert.hlsl" -Fo "compiled/$name.vert.dxil"
+    dxc -T ps_6_0 -E main "$name.frag.hlsl" -Fo "compiled/$name.frag.dxil"
+    rm -f "$name.vert.hlsl" "$name.frag.hlsl"
+done
 
 echo "shaders rebuilt:"
 ls -l compiled/
