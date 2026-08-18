@@ -17,8 +17,21 @@ A Godot-like game engine. 2D and 3D, built-in editor, own scripting language.
 RoseGold is the scripting language, developed alongside Strata in its own
 repo and pulled in as a `build.zig.zon` dependency. The engine reaches it
 through a narrow embedding API, which keeps the boundary honest and lets
-RoseGold have users other than Strata. Cross-cutting changes cost two
-commits; a local path override covers stretches of heavy iteration.
+RoseGold have users other than Strata.
+
+Scripting is optional at compile time, because a separate project can be
+absent, unpushed or mid-rewrite and Strata still has to build:
+
+- default — the pinned dependency, so a fresh clone needs no setup
+- `-Drosegold-path=../RoseGold_Zig` — a local checkout instead, so edits
+  on either side are picked up without publishing a commit and bumping a
+  hash. This is what makes iterating on both at once bearable.
+- `-Dscripting=false` — no RoseGold at all
+
+Keep the checkout beside Strata rather than inside it. `build.zig.zon`'s
+`.paths` does not respect `.gitignore`, so a clone under `src/` lands in
+Strata's own package contents — which is why `.paths` now names the three
+source trees individually rather than all of `src`.
 
 **On SDL:** built from source as a Zig package, not linked from the
 system. `strata_runtime` is compiled on demand at export time, and a

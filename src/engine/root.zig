@@ -9,6 +9,7 @@ pub const platform = @import("platform.zig");
 pub const app = @import("app.zig");
 pub const assets = @import("assets.zig");
 pub const render = @import("render.zig");
+pub const scripting = @import("scripting.zig");
 
 pub const Entity = ecs.Entity;
 pub const World = ecs.World;

@@ -1,52 +1,21 @@
 const std = @import("std");
 
-// Although this function looks imperative, it does not perform the build
-// directly and instead it mutates the build graph (`b`) that will be then
-// executed by an external runner. The functions in `std.Build` implement a DSL
-// for defining build steps and express dependencies between them, allowing the
-// build runner to parallelize the build automatically (and the cache system to
-// know when a step doesn't need to be re-run).
 pub fn build(b: *std.Build) void {
-    // Standard target options allow the person running `zig build` to choose
-    // what target to build for. Here we do not override the defaults, which
-    // means any target is allowed, and the default is native. Other options
-    // for restricting supported target set are available.
     const target = b.standardTargetOptions(.{});
-    // Standard optimization options allow the person running `zig build` to select
-    // between Debug, ReleaseSafe, ReleaseFast, and ReleaseSmall. Here we do not
-    // set a preferred release mode, allowing the user to decide how to optimize.
     const optimize = b.standardOptimizeOption(.{});
-    // It's also possible to define more custom flags to toggle optional features
-    // of this build script using `b.option()`. All defined flags (including
-    // target and optimize options) will be listed when running `zig build --help`
-    // in this directory.
 
-    // This creates a module, which represents a collection of source files alongside
-    // some compilation options, such as optimization mode and linked system libraries.
-    // Zig modules are the preferred way of making Zig code available to consumers.
-    // addModule defines a module that we intend to make available for importing
-    // to our consumers. We must give it a name because a Zig package can expose
-    // multiple modules and consumers will need to be able to specify which
-    // module they want to access.
     // SDL is built from source rather than linked from the system, so the
-    // runtime can be cross-compiled to any target at export time. A system
-    // SDL would mean needing a matching one for every target you export to.
-    const sdl_dep = b.dependency("sdl", .{
-        .target = target,
-        .optimize = optimize,
-    });
+    // runtime can be cross-compiled to any target at export time. A system SDL
+    // would mean needing a matching one for every target you export to.
+    const sdl_dep = b.dependency("sdl", .{ .target = target, .optimize = optimize });
     const sdl_lib = sdl_dep.artifact("SDL3");
 
+    const rosegold = rosegoldModule(b, target, optimize);
+
+    // --- engine ----------------------------------------------------------
+
     const mod = b.addModule("Strata", .{
-        // The root source file is the "entry point" of this module. Users of
-        // this module will only be able to access public declarations contained
-        // in this file, which means that if you have declarations that you
-        // intend to expose to consumers that were defined in other files part
-        // of this module, you will have to make sure to re-export them from
-        // the root file.
         .root_source_file = b.path("src/engine/root.zig"),
-        // Later on we'll use this module as the root module of a test executable
-        // which requires us to specify a target.
         .target = target,
         // Without this the module's tests always build in Debug, so `zig build
         // test -Doptimize=...` would silently not cover them.
@@ -54,18 +23,28 @@ pub fn build(b: *std.Build) void {
     });
     mod.linkLibrary(sdl_lib);
 
-    // dvui is editor-only scaffolding. It pulls the same SDL package the
-    // engine does, so the two dedup into a single libSDL3 rather than
-    // colliding at link time.
+    // Scripting is optional at compile time: the engine has to build whether or
+    // not RoseGold is available, since it is a separate project that may be
+    // absent, unpushed, or mid-rewrite.
+    const engine_options = b.addOptions();
+    engine_options.addOption(bool, "rosegold", rosegold != null);
+    mod.addOptions("build_options", engine_options);
+    if (rosegold) |rg| mod.addImport("rosegold", rg);
+
+    // --- editor ----------------------------------------------------------
+
+    // dvui is editor-only scaffolding. It pulls the same SDL package the engine
+    // does, so the two dedup into a single libSDL3 rather than colliding at
+    // link time.
     const dvui_dep = b.dependency("dvui", .{
         .target = target,
         .optimize = optimize,
         .backend = .sdl3gpu,
     });
 
-    // The editor is its own module: it depends on the engine, and the engine
-    // does not depend on it, so `strata_runtime` can link one without the
-    // other — and dvui goes with it when it is eventually dropped.
+    // Its own module: it depends on the engine, the engine does not depend on
+    // it, so `strata_runtime` can link one without the other — and dvui goes
+    // with it when it is eventually dropped.
     const editor_mod = b.addModule("editor", .{
         .root_source_file = b.path("src/editor/root.zig"),
         .target = target,
@@ -76,123 +55,93 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    // Here we define an executable. An executable needs to have a root module
-    // which needs to expose a `main` function. While we could add a main function
-    // to the module defined above, it's sometimes preferable to split business
-    // logic and the CLI into two separate modules.
-    //
-    // If your goal is to create a Zig library for others to use, consider if
-    // it might benefit from also exposing a CLI tool. A parser library for a
-    // data serialization format could also bundle a CLI syntax checker, for example.
-    //
-    // If instead your goal is to create an executable, consider if users might
-    // be interested in also being able to embed the core functionality of your
-    // program in their own executable in order to avoid the overhead involved in
-    // subprocessing your CLI tool.
-    //
-    // If neither case applies to you, feel free to delete the declaration you
-    // don't need and to put everything under a single module.
+    // --- executable ------------------------------------------------------
+
     const exe = b.addExecutable(.{
         .name = "Strata",
         .root_module = b.createModule(.{
-            // b.createModule defines a new module just like b.addModule but,
-            // unlike b.addModule, it does not expose the module to consumers of
-            // this package, which is why in this case we don't have to give it a name.
             .root_source_file = b.path("src/strata/main.zig"),
-            // Target and optimization levels must be explicitly wired in when
-            // defining an executable or library (in the root module), and you
-            // can also hardcode a specific target for an executable or library
-            // definition if desireable (e.g. firmware for embedded devices).
             .target = target,
             .optimize = optimize,
-            // List of modules available for import in source files part of the
-            // root module.
             .imports = &.{
-                // Here "Strata" is the name you will use in your source code to
-                // import this module (e.g. `@import("Strata")`). The name is
-                // repeated because you are allowed to rename your imports, which
-                // can be extremely useful in case of collisions (which can happen
-                // importing modules from different packages).
                 .{ .name = "Strata", .module = mod },
                 .{ .name = "editor", .module = editor_mod },
             },
         }),
     });
-
-    // This declares intent for the executable to be installed into the
-    // install prefix when running `zig build` (i.e. when executing the default
-    // step). By default the install prefix is `zig-out/` but can be overridden
-    // by passing `--prefix` or `-p`.
     b.installArtifact(exe);
 
-    // This creates a top level step. Top level steps have a name and can be
-    // invoked by name when running `zig build` (e.g. `zig build run`).
-    // This will evaluate the `run` step rather than the default step.
-    // For a top level step to actually do something, it must depend on other
-    // steps (e.g. a Run step, as we will see in a moment).
-    const run_step = b.step("run", "Run the app");
-
-    // This creates a RunArtifact step in the build graph. A RunArtifact step
-    // invokes an executable compiled by Zig. Steps will only be executed by the
-    // runner if invoked directly by the user (in the case of top level steps)
-    // or if another step depends on it, so it's up to you to define when and
-    // how this Run step will be executed. In our case we want to run it when
-    // the user runs `zig build run`, so we create a dependency link.
     const run_cmd = b.addRunArtifact(exe);
+    run_cmd.step.dependOn(b.getInstallStep());
+    if (b.args) |args| run_cmd.addArgs(args);
+
+    const run_step = b.step("run", "Run the app");
     run_step.dependOn(&run_cmd.step);
 
-    // By making the run step depend on the default step, it will be run from the
-    // installation directory rather than directly from within the cache directory.
-    run_cmd.step.dependOn(b.getInstallStep());
+    // --- tests -----------------------------------------------------------
 
-    // This allows the user to pass arguments to the application in the build
-    // command itself, like this: `zig build run -- arg1 arg2 etc`
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
+    // One test binary per module: a test executable covers a single module, so
+    // the engine, the editor and the CLI each need their own.
+    const test_step = b.step("test", "Run tests");
+    for ([_]*std.Build.Module{ mod, editor_mod, exe.root_module }) |test_mod| {
+        const tests = b.addTest(.{ .root_module = test_mod });
+        test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
+}
+
+/// Resolves RoseGold, or null when scripting is switched off or unresolved.
+///
+/// `-Drosegold-path` points at a local checkout and takes precedence, which is
+/// what makes iterating on the language and the engine together bearable: edits
+/// on either side are picked up without publishing a commit and bumping a hash.
+/// Without it, the pinned dependency in `build.zig.zon` is used, so a fresh
+/// clone builds with no extra setup.
+///
+/// The local path builds the module directly from source rather than going
+/// through RoseGold's own `build.zig`. That is faithful only while RoseGold
+/// exposes a plain source module with no build steps of its own; if it grows
+/// generated files or C dependencies, this has to call into its build instead.
+fn rosegoldModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) ?*std.Build.Module {
+    const enabled = b.option(
+        bool,
+        "scripting",
+        "Build with RoseGold linked in (default: true)",
+    ) orelse true;
+    const local = b.option(
+        []const u8,
+        "rosegold-path",
+        "Path to a local RoseGold checkout, overriding the pinned dependency",
+    );
+
+    if (!enabled) {
+        if (local != null) std.debug.panic("-Drosegold-path is meaningless with -Dscripting=false", .{});
+        return null;
     }
 
-    // Creates an executable that will run `test` blocks from the provided module.
-    // Here `mod` needs to define a target, which is why earlier we made sure to
-    // set the releative field.
-    const mod_tests = b.addTest(.{
-        .root_module = mod,
-    });
+    if (local) |path| {
+        const root = b.pathJoin(&.{ path, "src", "root.zig" });
+        // Caught here so a mistyped path says so, rather than surfacing as a
+        // confusing missing-file error deep in compilation.
+        std.Io.Dir.cwd().access(b.graph.io, root, .{}) catch |err| {
+            std.debug.panic(
+                "-Drosegold-path={s}: cannot read {s} ({s})",
+                .{ path, root, @errorName(err) },
+            );
+        };
+        return b.createModule(.{
+            .root_source_file = .{ .cwd_relative = root },
+            .target = target,
+            .optimize = optimize,
+        });
+    }
 
-    // A run step that will run the test executable.
-    const run_mod_tests = b.addRunArtifact(mod_tests);
-
-    // Creates an executable that will run `test` blocks from the executable's
-    // root module. Note that test executables only test one module at a time,
-    // hence why we have to create two separate ones.
-    const exe_tests = b.addTest(.{
-        .root_module = exe.root_module,
-    });
-
-    // A run step that will run the second test executable.
-    const run_exe_tests = b.addRunArtifact(exe_tests);
-
-    // A top level step for running all tests. dependOn can be called multiple
-    // times and since the two run steps do not depend on one another, this will
-    // make the two of them run in parallel.
-    const editor_tests = b.addTest(.{
-        .root_module = editor_mod,
-    });
-    const run_editor_tests = b.addRunArtifact(editor_tests);
-
-    const test_step = b.step("test", "Run tests");
-    test_step.dependOn(&run_editor_tests.step);
-    test_step.dependOn(&run_mod_tests.step);
-    test_step.dependOn(&run_exe_tests.step);
-
-    // Just like flags, top level steps are also listed in the `--help` menu.
-    //
-    // The Zig build system is entirely implemented in userland, which means
-    // that it cannot hook into private compiler APIs. All compilation work
-    // orchestrated by the build system will result in other Zig compiler
-    // subcommands being invoked with the right flags defined. You can observe
-    // these invocations when one fails (or you pass a flag to increase
-    // verbosity) to validate assumptions and diagnose problems.
-    //
-    // Lastly, the Zig build system is relatively simple and self-contained,
-    // and reading its source code will allow you to master it.
+    // Lazy so that -Dscripting=false skips fetching it entirely; when
+    // scripting is on, this resolves and downloads on first use.
+    const dep = b.lazyDependency("rosegold", .{ .target = target, .optimize = optimize }) orelse
+        return null;
+    return dep.module("RoseGold_Zig");
 }

@@ -106,7 +106,10 @@ pub fn main(init: std.process.Init) !void {
         while (options.frames == 0 or frame < options.frames) : (frame += 1) {
             try strata.app.step(stage);
         }
-        try stdout.print("strata: ran {d} headless frames\n", .{frame});
+        try stdout.print("strata: ran {d} headless frames (scripting: {s})\n", .{
+            frame,
+            if (strata.scripting.available) "RoseGold" else "unavailable",
+        });
         try stdout.flush();
         return;
     }

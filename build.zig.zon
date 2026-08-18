@@ -43,11 +43,25 @@
             .url = "git+https://github.com/david-vanderson/dvui#7c597c5564c3f55cdb876f5ea5a55bb7120cdef9",
             .hash = "dvui-0.5.0-dev-AQFJmYBGAQFhUuXUS0U7WFjJ08PUmNUhuzUVr7x7JPZK",
         },
+        // The scripting language, developed alongside Strata in its own repo.
+        // Lazy because nothing imports it yet, and because -Drosegold-path
+        // replaces it outright when iterating on both at once.
+        .rosegold = .{
+            .url = "https://github.com/allen6297/RoseGoldZig/archive/cef774871e76291f6efc4d8b69e5259670df251d.tar.gz",
+            .hash = "RoseGold_Zig-0.0.0-6RSebEjXDAAjKHvxOtwJroKFaB4hdYq7P9mNwWRjux0-",
+            .lazy = true,
+        },
     },
+    // The three source trees by name rather than all of `src`. A whole-directory
+    // include does not respect .gitignore, so anything checked out under src/ —
+    // a local RoseGold clone, say — would otherwise land in this package's
+    // contents and its hash.
     .paths = .{
         "build.zig",
         "build.zig.zon",
-        "src",
+        "src/engine",
+        "src/editor",
+        "src/strata",
         "README.md",
     },
 }
