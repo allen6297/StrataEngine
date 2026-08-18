@@ -432,9 +432,17 @@ Re-signing after appending does not work on macOS, contrary to what this
 file used to say. `codesign` rejects an appended Mach-O outright — "main
 executable failed strict validation" — because the trailing bytes sit
 outside what the format describes. The binary still runs locally, so
-export reports the refusal rather than failing. Distributing on macOS
-therefore wants the pack as a `game.pck` inside a .app bundle rather than
-appended, which is why the runtime supports both.
+single-file export reports the refusal rather than failing.
+
+So macOS gets a second format: `--bundle` writes a `.app` with the runtime
+copied **unmodified** into `Contents/MacOS` and the pack in
+`Contents/Resources/game.pck`. Nothing is appended, so the bundle signs
+and passes `codesign --verify --strict`. That is the distributable form on
+macOS; the single file is for handing someone a build quickly.
+
+The runtime looks in three places, in order: appended to itself, `game.pck`
+beside it, then `../Resources/game.pck`. The third is what makes the
+bundle work without the runtime knowing anything about bundles.
 
 Zig cross-compiles anywhere from anywhere, so the runtime is built on
 demand at export time. No downloadable export templates.

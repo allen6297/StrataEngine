@@ -16,6 +16,7 @@ const Options = struct {
     /// Export to this path instead of opening the editor.
     export_to: ?[]const u8 = null,
     sign: bool = true,
+    bundle: bool = false,
     scripted_drag: ?[2]u32 = null,
     scripted_save: bool = false,
     scripted_drag_px: ?[4]f32 = null,
@@ -61,6 +62,8 @@ pub fn main(init: std.process.Init) !void {
             options.scripted_drag_px = pts;
         } else if (std.mem.eql(u8, arg, "--save-now")) {
             options.scripted_save = true;
+        } else if (std.mem.eql(u8, arg, "--bundle")) {
+            options.bundle = true;
         } else if (std.mem.eql(u8, arg, "--no-sign")) {
             options.sign = false;
         } else if (std.mem.eql(u8, arg, "--export")) {
@@ -90,6 +93,7 @@ pub fn main(init: std.process.Init) !void {
             .scenes = &.{scene},
             .output_path = out_path,
             .sign = options.sign,
+            .format = if (options.bundle) .macos_bundle else .single_file,
         }) catch |err| {
             std.log.err("export failed: {s}", .{@errorName(err)});
             return err;

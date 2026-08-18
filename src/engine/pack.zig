@@ -211,10 +211,14 @@ pub const boot_entry = "boot";
 
 /// Mounts the game's pack, or returns null when there is none.
 ///
-/// Looks in two places, in the order the README specifies: appended to this
-/// executable, then `game.pck` beside it. `exe_path` is the path the process
-/// was launched with; the directory fallback uses SDL's base path so it does
-/// not depend on the working directory.
+/// Three places, in order: appended to this executable, `game.pck` beside it,
+/// then `../Resources/game.pck`. The last is the macOS .app layout, which is
+/// how a signed game ships there — appending to a Mach-O leaves it unsignable,
+/// so a bundle keeps the executable's bytes untouched.
+///
+/// `exe_path` is the path the process was launched with; the directory
+/// fallbacks use SDL's base path so they do not depend on the working
+/// directory.
 pub fn mount(
     gpa: Allocator,
     io: std.Io,
@@ -225,13 +229,20 @@ pub fn mount(
         if (try openAppended(gpa, io, .cwd(), path)) |found| return found;
     }
 
-    if (base_dir) |dir| {
-        const beside = try std.fs.path.join(gpa, &.{ dir, "game.pck" });
-        defer gpa.free(beside);
-        return openFile(gpa, io, .cwd(), beside) catch |err| switch (err) {
-            error.FileNotFound => null,
-            else => err,
-        };
+    const dir = base_dir orelse return null;
+    for ([_][]const []const u8{
+        &.{ dir, "game.pck" },
+        &.{ dir, "..", "Resources", "game.pck" },
+    }) |parts| {
+        const candidate = try std.fs.path.join(gpa, parts);
+        defer gpa.free(candidate);
+
+        if (openFile(gpa, io, .cwd(), candidate)) |found| {
+            return found;
+        } else |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        }
     }
     return null;
 }

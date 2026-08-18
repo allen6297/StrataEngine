@@ -31,7 +31,17 @@ pub const Error = error{
     /// The file write failed; the underlying cause is on the writer.
     WriteFailed,
 } || Allocator.Error || std.Io.Dir.ReadFileAllocError || std.Io.Dir.WriteFileError ||
-    std.Io.File.SetPermissionsError;
+    std.Io.File.SetPermissionsError || std.Io.Dir.CreateDirPathError;
+
+/// How the export is laid out.
+pub const Format = enum {
+    /// One file: the runtime with the pack appended. Simple to hand over, but
+    /// unsignable on macOS.
+    single_file,
+    /// A macOS .app, with the pack in Contents/Resources. The executable's
+    /// bytes are untouched, so the bundle signs and Gatekeeper accepts it.
+    macos_bundle,
+};
 
 pub const Options = struct {
     /// Where the runtime binary was built.
@@ -40,8 +50,13 @@ pub const Options = struct {
     scenes: []const []const u8,
     /// Path of the exported executable.
     output_path: []const u8,
-    /// Re-sign after appending. Only meaningful on macOS.
+    /// Re-sign afterwards. Only meaningful on macOS.
     sign: bool = true,
+    format: Format = .single_file,
+    /// Shown to the user and used for the bundle identifier. Defaults to the
+    /// output file's name.
+    display_name: ?[]const u8 = null,
+    bundle_identifier: ?[]const u8 = null,
 };
 
 pub const Report = struct {
@@ -57,18 +72,14 @@ pub const Report = struct {
 
 pub fn run(gpa: Allocator, io: std.Io, options: Options) Error!Report {
     if (options.scenes.len == 0) return error.NoScenes;
-
-    const runtime = std.Io.Dir.cwd().readFileAlloc(
-        io,
-        options.runtime_path,
-        gpa,
-        .limited(pack.max_pack_bytes),
-    ) catch |err| switch (err) {
-        error.FileNotFound => return error.RuntimeNotFound,
-        else => return err,
+    return switch (options.format) {
+        .single_file => singleFile(gpa, io, options),
+        .macos_bundle => macosBundle(gpa, io, options),
     };
-    defer gpa.free(runtime);
+}
 
+/// Builds the pack bytes for `options.scenes`.
+fn buildPack(gpa: Allocator, io: std.Io, options: Options, out: *std.Io.Writer) Error!usize {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -78,23 +89,44 @@ pub fn run(gpa: Allocator, io: std.Io, options: Options) Error!Report {
 
     // The boot entry names the scene to start, so the runtime does not have to
     // guess which of several scenes is the entry point.
-    const boot_name = std.fs.path.basename(options.scenes[0]);
-    try builder.add(gpa, pack.boot_entry, boot_name);
+    try builder.add(gpa, pack.boot_entry, std.fs.path.basename(options.scenes[0]));
 
     for (options.scenes) |path| {
         const text = try std.Io.Dir.cwd().readFileAlloc(
             io,
             path,
-            gpa,
+            a,
             .limited(strata.scene.loader.max_scene_bytes),
         );
         // Entries are keyed by base name, which is what a scene reference in a
         // pack will mean once scenes can reference each other.
         try builder.add(gpa, try a.dupe(u8, std.fs.path.basename(path)), text);
     }
-    defer for (builder.entries.items) |entry| {
-        if (!std.mem.eql(u8, entry.name, pack.boot_entry)) gpa.free(@constCast(entry.data));
+
+    try builder.write(out);
+    return builder.entries.items.len;
+}
+
+fn readRuntime(gpa: Allocator, io: std.Io, options: Options) Error![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(
+        io,
+        options.runtime_path,
+        gpa,
+        .limited(pack.max_pack_bytes),
+    ) catch |err| switch (err) {
+        error.FileNotFound => return error.RuntimeNotFound,
+        else => return err,
     };
+}
+
+fn singleFile(gpa: Allocator, io: std.Io, options: Options) Error!Report {
+
+    const runtime = try readRuntime(gpa, io, options);
+    defer gpa.free(runtime);
+
+    var packed_bytes: std.Io.Writer.Allocating = .init(gpa);
+    defer packed_bytes.deinit();
+    const entries = try buildPack(gpa, io, options, &packed_bytes.writer);
 
     if (std.fs.path.dirname(options.output_path)) |dir| {
         std.Io.Dir.cwd().createDirPath(io, dir) catch {};
@@ -111,7 +143,7 @@ pub fn run(gpa: Allocator, io: std.Io, options: Options) Error!Report {
         const w = &writer.interface;
 
         try w.writeAll(runtime);
-        try builder.write(w);
+        try w.writeAll(packed_bytes.written());
         try pack.writeTrailer(w, runtime.len);
         try w.flush();
 
@@ -129,11 +161,104 @@ pub fn run(gpa: Allocator, io: std.Io, options: Options) Error!Report {
 
     return .{
         .bytes_written = total,
-        .entries = builder.entries.items.len,
+        .entries = entries,
         .signed = signed,
         .sign_refused = refused,
     };
 }
+
+/// A macOS .app: the runtime copied unmodified into Contents/MacOS, the pack
+/// written to Contents/Resources, and the whole bundle signed.
+///
+/// Unmodified is the point. The single-file export appends to the executable,
+/// which leaves it structurally unsignable; here nothing is appended, so
+/// `codesign` accepts the bundle and the result is distributable.
+fn macosBundle(gpa: Allocator, io: std.Io, options: Options) Error!Report {
+    const runtime = try readRuntime(gpa, io, options);
+    defer gpa.free(runtime);
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const name = options.display_name orelse
+        std.fs.path.stem(std.fs.path.basename(options.output_path));
+
+    const bundle = if (std.mem.endsWith(u8, options.output_path, ".app"))
+        try a.dupe(u8, options.output_path)
+    else
+        try std.fmt.allocPrint(a, "{s}.app", .{options.output_path});
+
+    const macos_dir = try std.fs.path.join(a, &.{ bundle, "Contents", "MacOS" });
+    const resources_dir = try std.fs.path.join(a, &.{ bundle, "Contents", "Resources" });
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, macos_dir);
+    try cwd.createDirPath(io, resources_dir);
+
+    const exe_path = try std.fs.path.join(a, &.{ macos_dir, name });
+    var total: u64 = 0;
+    {
+        var file = try cwd.createFile(io, exe_path, .{});
+        defer file.close(io);
+        var buffer: [64 * 1024]u8 = undefined;
+        var writer = file.writer(io, &buffer);
+        try writer.interface.writeAll(runtime);
+        try writer.interface.flush();
+        file.setPermissions(io, .executable_file) catch {};
+        total += writer.pos;
+    }
+
+    var packed_bytes: std.Io.Writer.Allocating = .init(gpa);
+    defer packed_bytes.deinit();
+    const entries = try buildPack(gpa, io, options, &packed_bytes.writer);
+
+    const pck_path = try std.fs.path.join(a, &.{ resources_dir, "game.pck" });
+    try cwd.writeFile(io, .{ .sub_path = pck_path, .data = packed_bytes.written() });
+    total += packed_bytes.written().len;
+
+    const identifier = options.bundle_identifier orelse
+        try std.fmt.allocPrint(a, "com.strata.{s}", .{name});
+    const plist = try std.fmt.allocPrint(a, plist_template, .{ name, name, identifier, name });
+    const plist_path = try std.fs.path.join(a, &.{ bundle, "Contents", "Info.plist" });
+    try cwd.writeFile(io, .{ .sub_path = plist_path, .data = plist });
+    total += plist.len;
+
+    var signed = false;
+    var refused = false;
+    if (options.sign and @import("builtin").os.tag == .macos) {
+        signed = sign(gpa, io, bundle);
+        refused = !signed;
+    }
+
+    return .{
+        .bytes_written = total,
+        .entries = entries,
+        .signed = signed,
+        .sign_refused = refused,
+    };
+}
+
+/// NSHighResolutionCapable matters: without it macOS runs the window through a
+/// 2x upscaler and everything is blurry on a retina display.
+const plist_template =
+    \\<?xml version="1.0" encoding="UTF-8"?>
+    \\<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    \\<plist version="1.0">
+    \\<dict>
+    \\    <key>CFBundleName</key><string>{s}</string>
+    \\    <key>CFBundleDisplayName</key><string>{s}</string>
+    \\    <key>CFBundleIdentifier</key><string>{s}</string>
+    \\    <key>CFBundleExecutable</key><string>{s}</string>
+    \\    <key>CFBundlePackageType</key><string>APPL</string>
+    \\    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    \\    <key>CFBundleVersion</key><string>1.0</string>
+    \\    <key>CFBundleShortVersionString</key><string>1.0</string>
+    \\    <key>LSMinimumSystemVersion</key><string>11.0</string>
+    \\    <key>NSHighResolutionCapable</key><true/>
+    \\</dict>
+    \\</plist>
+    \\
+;
 
 /// Attempts an ad-hoc signature. Returns false if it did not take.
 ///
@@ -199,6 +324,86 @@ test "an export produces a runnable file with the pack appended" {
     const written = try std.Io.Dir.cwd().readFileAlloc(io, out_path, gpa, .limited(1 << 20));
     defer gpa.free(written);
     try testing.expectEqualStrings("PRETEND EXECUTABLE", written[0.."PRETEND EXECUTABLE".len]);
+}
+
+test "a macOS bundle puts the pack beside the executable, unmodified" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "runtime", .data = "PRETEND EXECUTABLE" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.tscn", .data = "scene text" });
+
+    const runtime_path = try tmp.dir.realPathFileAlloc(io, "runtime", gpa);
+    defer gpa.free(runtime_path);
+    const scene_path = try tmp.dir.realPathFileAlloc(io, "main.tscn", gpa);
+    defer gpa.free(scene_path);
+    const root = std.fs.path.dirname(runtime_path).?;
+    const out_path = try std.fs.path.join(gpa, &.{ root, "DemoGame" });
+    defer gpa.free(out_path);
+
+    const report = try run(gpa, io, .{
+        .runtime_path = runtime_path,
+        .scenes = &.{scene_path},
+        .output_path = out_path,
+        .format = .macos_bundle,
+        // Signing a fake Mach-O would fail and is not what this checks.
+        .sign = false,
+    });
+    try testing.expectEqual(@as(usize, 2), report.entries);
+
+    // The executable must be byte-identical to the runtime. That is the whole
+    // reason the bundle exists: appended data is what makes a Mach-O
+    // unsignable.
+    const exe = try tmp.dir.readFileAlloc(io, "DemoGame.app/Contents/MacOS/DemoGame", gpa, .limited(1 << 20));
+    defer gpa.free(exe);
+    try testing.expectEqualStrings("PRETEND EXECUTABLE", exe);
+
+    // And it carries no appended pack, so nothing shadows the Resources one.
+    try testing.expect((try pack.openAppended(gpa, io, tmp.dir, "DemoGame.app/Contents/MacOS/DemoGame")) == null);
+
+    var mounted = try pack.openFile(gpa, io, tmp.dir, "DemoGame.app/Contents/Resources/game.pck");
+    defer mounted.deinit();
+    try testing.expectEqualStrings("main.tscn", mounted.get(pack.boot_entry).?);
+    try testing.expectEqualStrings("scene text", mounted.get("main.tscn").?);
+
+    const plist = try tmp.dir.readFileAlloc(io, "DemoGame.app/Contents/Info.plist", gpa, .limited(1 << 16));
+    defer gpa.free(plist);
+    try testing.expect(std.mem.indexOf(u8, plist, "<key>CFBundleExecutable</key><string>DemoGame</string>") != null);
+    // Without this the window is upscaled and blurry on a retina display.
+    try testing.expect(std.mem.indexOf(u8, plist, "NSHighResolutionCapable") != null);
+}
+
+test "a bundle path already ending in .app is not doubled" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "runtime", .data = "X" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.tscn", .data = "y" });
+    const runtime_path = try tmp.dir.realPathFileAlloc(io, "runtime", gpa);
+    defer gpa.free(runtime_path);
+    const scene_path = try tmp.dir.realPathFileAlloc(io, "main.tscn", gpa);
+    defer gpa.free(scene_path);
+    const root = std.fs.path.dirname(runtime_path).?;
+    const out_path = try std.fs.path.join(gpa, &.{ root, "Game.app" });
+    defer gpa.free(out_path);
+
+    _ = try run(gpa, io, .{
+        .runtime_path = runtime_path,
+        .scenes = &.{scene_path},
+        .output_path = out_path,
+        .format = .macos_bundle,
+        .sign = false,
+    });
+
+    try tmp.dir.access(io, "Game.app/Contents/MacOS/Game", .{});
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.access(io, "Game.app.app/Contents/MacOS/Game", .{}),
+    );
 }
 
 test "exporting without scenes is refused" {
