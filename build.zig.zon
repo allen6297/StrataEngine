@@ -54,8 +54,8 @@
         // Lazy because nothing imports it yet, and because -Drosegold-path
         // replaces it outright when iterating on both at once.
         .rosegold = .{
-            .url = "https://github.com/allen6297/RoseGoldZig/archive/dbce68d2f8ce1df01af71d6d877db77ce5ec8d47.tar.gz",
-            .hash = "RoseGold_Zig-0.0.0-6RSebMSeDQCW0BKJpbNsZE7xF9MlohPf7HwMjBs1RhFd",
+            .url = "https://github.com/allen6297/RoseGoldZig/archive/b6e35bc.tar.gz",
+            .hash = "RoseGold_Zig-0.0.0-6RSebEigDQBt8amy7XICMh81B_CWjtDd24xo07Bmu6_v",
             .lazy = true,
         },
     },
