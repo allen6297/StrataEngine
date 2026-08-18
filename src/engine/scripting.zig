@@ -1,46 +1,70 @@
 //! The RoseGold boundary.
 //!
-//! Scripting is optional at compile time. RoseGold is a separate project with
-//! its own repo and release cadence, so the engine has to build whether or not
-//! it is present — otherwise every Strata build is hostage to the state of a
-//! language that is still being written.
+//! Scripting is optional at compile time, and optional in two separate ways.
+//! RoseGold may not be linked in at all (`-Dscripting=false`, or an unresolved
+//! dependency), and the version that *is* linked may predate the embedding
+//! surface the engine needs. Both are ordinary situations for a separate
+//! project on its own release cadence, and neither may break the build.
 //!
-//! Availability is decided by `build.zig`: `-Drosegold-path` for a local
-//! checkout, otherwise the pinned dependency, otherwise nothing.
-//!
-//! What is here is the wiring, not the boundary. `Script` as a component, the
-//! embed API (`create VM -> load bytecode -> call function -> read/write host
-//! struct`) and the type registry that marshals a RoseGold value into a
-//! component field are step 6. Today the module exposes only what `zig init`
-//! generated, so `smokeTest` checks that the plumbing reaches it and nothing
-//! more.
+//! So availability is a property of what the module actually exposes, not of
+//! whether it resolved: an older RoseGold exports only its own skeleton, and
+//! reaching for `module.vm` there is a compile error rather than a runtime
+//! one. `status` says which of the three states applies, and the engine
+//! reports it rather than failing or pretending.
 
 const std = @import("std");
 
 const build_options = @import("build_options");
 
-/// Whether the engine was built with RoseGold linked in.
-pub const available = build_options.rosegold;
-
 /// The RoseGold module, or an empty namespace when it was not linked.
-pub const vm = if (available) @import("rosegold") else struct {};
+pub const module = if (build_options.rosegold) @import("rosegold") else struct {};
 
-/// Proves the module resolved and is callable across the boundary. Returns
-/// null when scripting was not built in.
-///
-/// Deliberately trivial: it calls into whatever RoseGold currently exports, so
-/// it verifies the build wiring without pretending an embed API exists.
-pub fn smokeTest() ?i32 {
-    if (!available) return null;
-    return vm.add(2, 3);
+/// Whether the linked RoseGold exposes the embedding surface.
+pub const available = build_options.rosegold and
+    @hasDecl(module, "vm") and
+    @hasDecl(module, "parser");
+
+pub const Status = enum {
+    /// Built without RoseGold.
+    absent,
+    /// Linked, but too old to embed: its module root does not expose `vm` and
+    /// `parser`.
+    no_embedding_api,
+    ready,
+};
+
+pub const status: Status = if (!build_options.rosegold)
+    .absent
+else if (!available)
+    .no_embedding_api
+else
+    .ready;
+
+pub fn describe() []const u8 {
+    return switch (status) {
+        .absent => "unavailable",
+        .no_embedding_api => "linked, but no embedding API",
+        .ready => "RoseGold",
+    };
 }
 
-test "scripting reports its own availability honestly" {
-    // Both outcomes are correct; what would be wrong is claiming to be
-    // available and then failing to resolve the module.
-    if (available) {
-        try std.testing.expectEqual(@as(?i32, 5), smokeTest());
-    } else {
-        try std.testing.expectEqual(@as(?i32, null), smokeTest());
+/// The VM's embedding surface: `Session`, host functions, marshalling,
+/// bytecode serialization. See RoseGold's docs/vm-api.md.
+pub const rg = if (available) module.vm else struct {};
+
+/// RoseGold's parser, for turning script source into a module the VM compiles.
+pub const parser = if (available) module.parser else struct {};
+
+test "scripting reports its own state honestly" {
+    // Every state is correct; what would be wrong is claiming to be ready and
+    // then failing to resolve the embedding surface.
+    switch (status) {
+        .ready => {
+            try std.testing.expect(available);
+            try std.testing.expect(@hasDecl(rg, "Session"));
+            try std.testing.expect(@hasDecl(parser, "parse"));
+        },
+        .absent, .no_embedding_api => try std.testing.expect(!available),
     }
+    try std.testing.expect(describe().len > 0);
 }

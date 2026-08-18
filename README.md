@@ -380,10 +380,36 @@ Scripting needs the embedding API working, not the language finished.
 `create VM -> load bytecode -> call function -> read/write host struct`
 comes before syntax settles.
 
+**Each entity gets its own VM Session.** A Session owns its module globals,
+and those globals *are* the script instance's state — two nodes running
+the same script need separate ones.
+
+**A script reaches the engine only through host functions**, and the host
+context is bound to one entity. So a script can move itself and nothing
+else; widening that is a deliberate act of adding a host function rather
+than an accident of exposure. The surface today is
+`get_x`/`get_y`/`set_pos`/`get_rotation`/`set_rotation`.
+
+Scripts run as a system — before the command flush and before transforms
+are recomputed — so a node a script moves this frame is drawn there this
+frame.
+
+A script that fails to compile or faults at runtime is switched off rather
+than retried: the same error sixty times a second is noise, and a
+half-broken script mutating the world is worse than one that stopped.
+Errors go to a reporter, not stderr, because they belong in front of
+whoever is editing the script.
+
 The shape of that boundary is set by marshalling rather than lifecycle.
 Turning a RoseGold value into a component field needs a type registry on
 the engine side for the VM to interrogate — the same one the scene format
 and inspector use, described above.
+
+Scripting has three states, and the engine reports which one it is in
+rather than failing: `absent` (not linked), `no_embedding_api` (linked,
+but an older RoseGold whose module root does not expose `vm` and
+`parser`), and `ready`. The middle one exists because a separate project
+on its own cadence will sometimes be behind what the engine wants.
 
 ## | Physics
 

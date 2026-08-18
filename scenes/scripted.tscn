@@ -1,0 +1,17 @@
+[node type="Node2D" name="World"]
+
+[node type="ColorRect" name="Ground" parent="."]
+transform2d/position = (0, 200)
+colorrect/size = (600, 60)
+colorrect/color = (0.3, 0.7, 0.35, 1)
+
+[node type="ColorRect" name="Spinner" parent="."]
+transform2d/position = (-120, 0)
+colorrect/size = (90, 90)
+colorrect/color = (0.9, 0.45, 0.3, 1)
+script/source = "scenes/spin.rg"
+
+[node type="ColorRect" name="Still" parent="."]
+transform2d/position = (140, 0)
+colorrect/size = (90, 90)
+colorrect/color = (0.4, 0.5, 0.85, 1)

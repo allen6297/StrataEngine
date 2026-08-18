@@ -27,6 +27,27 @@ const Options = struct {
     screenshot: ?[:0]const u8 = null,
 };
 
+/// Serves script source from the mounted pack, falling back to the working
+/// directory when running loose.
+const ScriptSources = struct {
+    pack: ?*strata.pack.Pack,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+
+    fn sources(self: *ScriptSources) strata.script.Sources {
+        return .{ .ctx = self, .lookup = lookup };
+    }
+
+    fn lookup(ctx: ?*anyopaque, name: []const u8) ?[]const u8 {
+        const self: *ScriptSources = @ptrCast(@alignCast(ctx.?));
+        if (self.pack) |p| return p.get(name);
+
+        // Leaked deliberately: the source has to outlive the Session that
+        // compiled it, and the process owns it either way.
+        return std.Io.Dir.cwd().readFileAlloc(self.io, name, self.gpa, .limited(1 << 20)) catch null;
+    }
+};
+
 /// Directory holding this executable, via SDL so it does not depend on the
 /// working directory. SDL owns the string.
 fn basePath() ?[]const u8 {
@@ -135,6 +156,12 @@ pub fn main(init: std.process.Init) !void {
         };
     }
 
+    // Scripts come from the pack when there is one, and from disk otherwise,
+    // so a dev run and a shipped game behave the same way.
+    var script_sources: ScriptSources = .{ .pack = if (mounted) |*p| p else null, .io = init.io, .gpa = gpa };
+    var scripts: strata.script.System = .init(gpa, &world, .{ .sources = script_sources.sources() });
+    defer scripts.deinit();
+
     const stage: strata.app.Stage = .{
         .world = &world,
         .tree = &tree,
@@ -145,6 +172,7 @@ pub fn main(init: std.process.Init) !void {
     if (options.headless) {
         var frame: u32 = 0;
         while (options.frames == 0 or frame < options.frames) : (frame += 1) {
+            scripts.step(1.0 / 60.0);
             try strata.app.step(stage);
         }
         try stdout.print("strata_runtime: {d} headless frames, {d} nodes, {s}\n", .{
@@ -183,10 +211,11 @@ pub fn main(init: std.process.Init) !void {
     var camera: strata.render.Camera2D = .{};
     const clear: strata.math.Color = .{ .r = 0.06, .g = 0.06, .b = 0.08, .a = 1 };
 
-    try stdout.print("strata_runtime: {s} ({s}), {d} nodes\n", .{
+    try stdout.print("strata_runtime: {s} ({s}), {d} nodes, scripting: {s}\n", .{
         if (source_name.len > 0) source_name else "no scene",
         if (mounted != null) "packed" else "loose",
         world.count(strata.Node),
+        strata.scripting.describe(),
     });
     try stdout.flush();
 
@@ -195,8 +224,11 @@ pub fn main(init: std.process.Init) !void {
         const input = window.poll();
         if (input.quit or input.pressed(.escape)) break;
 
-        // input -> systems -> flush -> refresh -> propagate -> render.
-        // Systems are what scripting will slot into.
+        // input -> systems -> flush -> refresh -> propagate -> render. Scripts
+        // are a system, so they run before the flush and before transforms are
+        // recomputed — a script that moves a node this frame is drawn there
+        // this frame.
+        scripts.step(input.dt);
         try strata.app.step(stage);
 
         const viewport: strata.math.Vec2 = .{

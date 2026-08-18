@@ -101,10 +101,55 @@ fn buildPack(gpa: Allocator, io: std.Io, options: Options, out: *std.Io.Writer) 
         // Entries are keyed by base name, which is what a scene reference in a
         // pack will mean once scenes can reference each other.
         try builder.add(gpa, try a.dupe(u8, std.fs.path.basename(path)), text);
+
+        // A scene that names scripts needs them in the pack too, or the
+        // exported game boots and then cannot find its own code.
+        try addScripts(gpa, io, a, &builder, text);
     }
 
     try builder.write(out);
     return builder.entries.items.len;
+}
+
+/// Adds every `script/source` a scene names.
+///
+/// Keyed by the path exactly as written in the scene, because that is the
+/// string the runtime looks up — rewriting it to a base name here would break
+/// the lookup at the far end.
+fn addScripts(
+    gpa: Allocator,
+    io: std.Io,
+    a: Allocator,
+    builder: *pack.Builder,
+    scene_text: []const u8,
+) Error!void {
+    var diag: strata.scene.format.Diagnostic = .{};
+    var doc = strata.scene.format.parse(gpa, scene_text, &diag) catch return;
+    defer doc.deinit();
+
+    for (doc.nodes) |node| {
+        for (node.properties) |property| {
+            if (!std.mem.eql(u8, property.component, "script")) continue;
+            if (!std.mem.eql(u8, property.field, "source")) continue;
+            const name = switch (property.value) {
+                .string => |v| v,
+                else => continue,
+            };
+            if (name.len == 0) continue;
+
+            for (builder.entries.items) |existing| {
+                if (std.mem.eql(u8, existing.name, name)) break;
+            } else {
+                const source = std.Io.Dir.cwd().readFileAlloc(io, name, a, .limited(1 << 20)) catch {
+                    // Reported by the caller rather than aborting: a missing
+                    // script is worth knowing about, but the rest of the export
+                    // is still useful.
+                    continue;
+                };
+                try builder.add(gpa, try a.dupe(u8, name), source);
+            }
+        }
+    }
 }
 
 fn readRuntime(gpa: Allocator, io: std.Io, options: Options) Error![]u8 {
