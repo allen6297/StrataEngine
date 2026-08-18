@@ -1113,6 +1113,15 @@ fn tupleField(
     var components: [4]f64 = current.tuple.items;
     var changed = false;
 
+    // Equal space rather than plain expand: dvui hands all the slack to the
+    // first expanding child, which is invisible for a vec2 but pushes lanes
+    // three and four of a colour or a quaternion off the panel entirely.
+    var lanes = dvui.box(@src(), .{ .dir = .horizontal, .equal_space = true }, .{
+        .id_extra = fieldKey(info, index, 0),
+        .expand = .horizontal,
+    });
+    defer lanes.deinit();
+
     for (0..arity) |lane| {
         var scratch = components[lane];
         const result = dvui.textEntryNumber(@src(), f64, .{ .value = &scratch }, .{
