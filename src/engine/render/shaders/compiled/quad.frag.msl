@@ -11,12 +11,13 @@ struct main0_out
 struct main0_in
 {
     float4 frag_color [[user(locn0)]];
+    float2 frag_uv [[user(locn1)]];
 };
 
-fragment main0_out main0(main0_in in [[stage_in]])
+fragment main0_out main0(main0_in in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler texSmplr [[sampler(0)]])
 {
     main0_out out = {};
-    out.out_color = in.frag_color;
+    out.out_color = tex.sample(texSmplr, in.frag_uv) * in.frag_color;
     return out;
 }
 

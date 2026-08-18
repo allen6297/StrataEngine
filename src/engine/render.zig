@@ -20,6 +20,7 @@ const Allocator = std.mem.Allocator;
 /// list through dvui instead; this is what `strata_runtime` uses.
 pub const gpu = @import("render/gpu.zig");
 
+const assets = @import("assets.zig");
 const ecs = @import("ecs.zig");
 const math = @import("math.zig");
 const scene = @import("scene.zig");
@@ -28,6 +29,7 @@ const Entity = ecs.Entity;
 const World = ecs.World;
 const Vec2 = math.Vec2;
 const Color = math.Color;
+const AssetId = assets.AssetId;
 const Transform2D = scene.Transform2D;
 
 /// A solid rectangle, centred on its node's origin.
@@ -39,12 +41,26 @@ pub const ColorRect = struct {
     color: Color = .{ .r = 0.35, .g = 0.55, .b = 0.9, .a = 1 },
 };
 
+/// A textured sprite. `size` of zero means "use the texture's own size", so a
+/// sprite dropped into a scene appears at its natural dimensions without
+/// anyone typing them in.
+pub const Sprite2D = struct {
+    texture: AssetId = .none,
+    size: Vec2 = .{},
+    /// Multiplied with the texture. White leaves it alone.
+    color: Color = .{},
+};
+
 /// Screen-space quad, corners in order: top-left, top-right, bottom-right,
 /// bottom-left of the *untransformed* rectangle. Rotation can put them
 /// anywhere, so nothing downstream may assume they are axis-aligned.
 pub const Quad = struct {
     corners: [4]Vec2,
     color: Color,
+    /// `.none` draws a solid colour. A backend resolves this to its own
+    /// texture object; the draw list stays free of GPU handles so both
+    /// backends can consume it.
+    texture: AssetId = .none,
 
     /// Axis-aligned bounds, for culling and hit-testing.
     pub fn bounds(q: Quad) Bounds {
@@ -109,6 +125,23 @@ pub const Camera2D = struct {
     pub const max_zoom = 64;
 };
 
+/// Answers "how big is this texture", so a sprite that did not specify a size
+/// can use the image's own. Supplied by whoever owns the loaded textures.
+pub const TextureSizes = struct {
+    ctx: ?*anyopaque = null,
+    lookup: *const fn (ctx: ?*anyopaque, id: AssetId) ?Vec2,
+
+    /// Nothing is known, so sprites without an explicit size are skipped
+    /// rather than drawn at a guessed one.
+    pub const none: TextureSizes = .{ .lookup = lookupNothing };
+
+    fn lookupNothing(ctx: ?*anyopaque, id: AssetId) ?Vec2 {
+        _ = ctx;
+        _ = id;
+        return null;
+    }
+};
+
 pub const DrawList = struct {
     quads: std.ArrayList(Quad) = .empty,
     /// Quads skipped because they fell outside the viewport.
@@ -133,34 +166,74 @@ pub const DrawList = struct {
         camera: Camera2D,
         viewport: Vec2,
     ) Allocator.Error!void {
+        return self.buildWith(gpa, world, camera, viewport, TextureSizes.none);
+    }
+
+    /// As `build`, but with a way to ask how big a texture is — which is what
+    /// lets a sprite with no explicit size draw at its natural dimensions.
+    pub fn buildWith(
+        self: *DrawList,
+        gpa: Allocator,
+        world: *const World,
+        camera: Camera2D,
+        viewport: Vec2,
+        sizes: TextureSizes,
+    ) Allocator.Error!void {
         self.quads.clearRetainingCapacity();
         self.culled = 0;
 
         const screen: Bounds = .{ .min = .{}, .max = viewport };
-        const pool = world.pool(ColorRect) orelse return;
 
-        for (pool.entities(), pool.values()) |e, rect| {
-            const transform = world.get(Transform2D, e) orelse continue;
-
-            const half = rect.size.scaled(0.5);
-            const local = [4]Vec2{
-                .{ .x = -half.x, .y = -half.y },
-                .{ .x = half.x, .y = -half.y },
-                .{ .x = half.x, .y = half.y },
-                .{ .x = -half.x, .y = half.y },
-            };
-
-            var quad: Quad = .{ .corners = undefined, .color = rect.color };
-            for (local, 0..) |corner, i| {
-                quad.corners[i] = camera.worldToScreen(transform.world.xform(corner), viewport);
+        if (world.pool(ColorRect)) |pool| {
+            for (pool.entities(), pool.values()) |e, rect| {
+                try self.emit(gpa, world, e, camera, viewport, screen, rect.size, rect.color, .none);
             }
-
-            if (!quad.bounds().overlaps(screen)) {
-                self.culled += 1;
-                continue;
-            }
-            try self.quads.append(gpa, quad);
         }
+
+        if (world.pool(Sprite2D)) |pool| {
+            for (pool.entities(), pool.values()) |e, sprite| {
+                const size = if (sprite.size.x > 0 and sprite.size.y > 0)
+                    sprite.size
+                else
+                    sizes.lookup(sizes.ctx, sprite.texture) orelse continue;
+
+                try self.emit(gpa, world, e, camera, viewport, screen, size, sprite.color, sprite.texture);
+            }
+        }
+    }
+
+    fn emit(
+        self: *DrawList,
+        gpa: Allocator,
+        world: *const World,
+        e: Entity,
+        camera: Camera2D,
+        viewport: Vec2,
+        screen: Bounds,
+        size: Vec2,
+        color: Color,
+        texture: AssetId,
+    ) Allocator.Error!void {
+        const transform = world.get(Transform2D, e) orelse return;
+
+        const half = size.scaled(0.5);
+        const local = [4]Vec2{
+            .{ .x = -half.x, .y = -half.y },
+            .{ .x = half.x, .y = -half.y },
+            .{ .x = half.x, .y = half.y },
+            .{ .x = -half.x, .y = half.y },
+        };
+
+        var quad: Quad = .{ .corners = undefined, .color = color, .texture = texture };
+        for (local, 0..) |corner, i| {
+            quad.corners[i] = camera.worldToScreen(transform.world.xform(corner), viewport);
+        }
+
+        if (!quad.bounds().overlaps(screen)) {
+            self.culled += 1;
+            return;
+        }
+        try self.quads.append(gpa, quad);
     }
 };
 

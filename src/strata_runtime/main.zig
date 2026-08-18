@@ -27,6 +27,48 @@ const Options = struct {
     screenshot: ?[:0]const u8 = null,
 };
 
+/// Uploads any texture a sprite references that the renderer has not seen.
+///
+/// Driven by what the scene actually uses rather than by the whole library, so
+/// an unused asset costs nothing.
+fn loadPendingTextures(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    renderer: *strata.render.gpu.Renderer,
+    world: *strata.World,
+    library: *strata.assets.Library,
+    mounted: ?*strata.pack.Pack,
+) !void {
+    const pool = world.pool(strata.render.Sprite2D) orelse return;
+
+    for (pool.values()) |sprite| {
+        if (sprite.texture == .none) continue;
+        if (renderer.textures.contains(sprite.texture) or renderer.failed.contains(sprite.texture)) continue;
+
+        var hex: [17]u8 = undefined;
+        var name_writer: std.Io.Writer = .fixed(&hex);
+        sprite.texture.format(&name_writer) catch continue;
+        const key = name_writer.buffered();
+
+        const bytes: []const u8 = blk: {
+            // In a pack, textures are keyed by their asset id — the path they
+            // came from is a development detail that does not ship.
+            if (mounted) |p| break :blk p.get(key) orelse continue;
+
+            const asset = library.find(sprite.texture) orelse continue;
+            break :blk std.Io.Dir.cwd().readFileAlloc(io, asset.path, gpa, .limited(64 << 20)) catch continue;
+        };
+
+        renderer.loadTexture(sprite.texture, bytes) catch |err| {
+            std.log.err("texture {s}: {s} ({s})", .{
+                key,
+                @errorName(err),
+                strata.assets.image.lastError(),
+            });
+        };
+    }
+}
+
 /// Serves script source from the mounted pack, falling back to the working
 /// directory when running loose.
 const ScriptSources = struct {
@@ -167,6 +209,22 @@ pub fn main(init: std.process.Init) !void {
     });
     defer scripts.deinit();
 
+    // Textures come from the pack when there is one, and from the project
+    // directory otherwise. Loaded on first use rather than up front, so a scene
+    // only pays for what it shows.
+    var library: strata.assets.Library = .init(gpa);
+    defer library.deinit();
+    if (mounted == null) {
+        var seed: u64 = 0;
+        init.io.random(std.mem.asBytes(&seed));
+        var prng: std.Random.DefaultPrng = .init(seed);
+        var rng = prng.random();
+        _ = strata.assets.scan(&library, init.io, .cwd(), "art", &rng) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => std.log.warn("asset scan: {s}", .{@errorName(err)}),
+        };
+    }
+
     const stage: strata.app.Stage = .{
         .world = &world,
         .tree = &tree,
@@ -212,6 +270,7 @@ pub fn main(init: std.process.Init) !void {
     var draw_list: strata.render.DrawList = .empty;
     defer draw_list.deinit(gpa);
 
+
     // Centred on the origin, which is where a scene authored in the editor
     // viewport sits by default.
     var camera: strata.render.Camera2D = .{};
@@ -241,7 +300,8 @@ pub fn main(init: std.process.Init) !void {
             .x = @floatFromInt(input.width),
             .y = @floatFromInt(input.height),
         };
-        try draw_list.build(gpa, &world, camera, viewport);
+        try loadPendingTextures(gpa, init.io, &renderer, &world, &library, if (mounted) |*p| p else null);
+        try draw_list.buildWith(gpa, &world, camera, viewport, renderer.textureSizes());
 
         const last = options.frames != 0 and frame + 1 >= options.frames;
         const capture: ?[*:0]const u8 = if (last) if (options.screenshot) |p| p.ptr else null else null;

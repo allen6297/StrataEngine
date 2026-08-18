@@ -78,6 +78,16 @@ pub fn run(gpa: Allocator, options: Options) !void {
     var editor: Editor = .init(gpa, options.io, &world, &tree, &doc, &layout);
     defer editor.deinit();
 
+    // Before the scene loads, so a sprite's texture id resolves on the first
+    // frame rather than after the file is touched again.
+    {
+        var seed: u64 = 0;
+        options.io.random(std.mem.asBytes(&seed));
+        var prng: std.Random.DefaultPrng = .init(seed);
+        var rng = prng.random();
+        editor.scanAssets("art", &rng);
+    }
+
     // The loaded scene owns the strings its nodes borrow, so it has to outlive
     // the session. Edits move their own strings into the document's arena.
     var opened: ?strata.scene.Scene = null;

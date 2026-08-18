@@ -38,12 +38,19 @@ pub const propagateAll = transform.propagateAll;
 /// free. The list is short because the engine is: transforms are what exists
 /// so far, and it grows as the renderer and physics land.
 pub const builtin_registry: Registry = .init(
-    .{ Transform2D, Transform3D, @import("render.zig").ColorRect, @import("script.zig").Script },
+    .{
+        Transform2D,
+        Transform3D,
+        @import("render.zig").ColorRect,
+        @import("render.zig").Sprite2D,
+        @import("script.zig").Script,
+    },
     &.{
         .{ .name = "Node", .components = &.{} },
         .{ .name = "Node2D", .components = &.{"transform2d"} },
         .{ .name = "Node3D", .components = &.{"transform3d"} },
         .{ .name = "ColorRect", .components = &.{ "transform2d", "colorrect" } },
+        .{ .name = "Sprite2D", .components = &.{ "transform2d", "sprite2d" } },
     },
 );
 

@@ -50,6 +50,9 @@ pub const Options = struct {
     scenes: []const []const u8,
     /// Path of the exported executable.
     output_path: []const u8,
+    /// Where project assets live. Scanned so the pack can carry the textures a
+    /// scene references.
+    assets_dir: []const u8 = "art",
     /// Re-sign afterwards. Only meaningful on macOS.
     sign: bool = true,
     format: Format = .single_file,
@@ -87,6 +90,17 @@ fn buildPack(gpa: Allocator, io: std.Io, options: Options, out: *std.Io.Writer) 
     var builder: pack.Builder = .empty;
     defer builder.deinit(gpa);
 
+    // Assets are resolved through the library rather than by path, because a
+    // scene refers to them by id. Scanning here also means an asset that was
+    // never opened in the editor still gets an id before it is packed.
+    var library: strata.assets.Library = .init(gpa);
+    defer library.deinit();
+    var seed: u64 = 0;
+    io.random(std.mem.asBytes(&seed));
+    var prng: std.Random.DefaultPrng = .init(seed);
+    var rng = prng.random();
+    _ = strata.assets.scan(&library, io, .cwd(), options.assets_dir, &rng) catch {};
+
     // The boot entry names the scene to start, so the runtime does not have to
     // guess which of several scenes is the entry point.
     try builder.add(gpa, pack.boot_entry, std.fs.path.basename(options.scenes[0]));
@@ -105,10 +119,55 @@ fn buildPack(gpa: Allocator, io: std.Io, options: Options, out: *std.Io.Writer) 
         // A scene that names scripts needs them in the pack too, or the
         // exported game boots and then cannot find its own code.
         try addScripts(gpa, io, a, &builder, text);
+        try addAssets(gpa, io, a, &builder, &library, text);
     }
 
     try builder.write(out);
     return builder.entries.items.len;
+}
+
+/// Adds every asset a scene references, keyed by id.
+///
+/// Ids rather than paths: the project layout is a development detail, and an
+/// exported game should not depend on `art/` still existing. The id is what the
+/// scene carries, so it is what the runtime asks the pack for.
+fn addAssets(
+    gpa: Allocator,
+    io: std.Io,
+    a: Allocator,
+    builder: *pack.Builder,
+    library: *const strata.assets.Library,
+    scene_text: []const u8,
+) Error!void {
+    var diag: strata.scene.format.Diagnostic = .{};
+    var doc = strata.scene.format.parse(gpa, scene_text, &diag) catch return;
+    defer doc.deinit();
+
+    for (doc.nodes) |node| {
+        for (node.properties) |property| {
+            const id = switch (property.value) {
+                .asset => |v| v,
+                else => continue,
+            };
+            if (id == .none) continue;
+
+            const asset = library.find(id) orelse continue;
+
+            var hex: [17]u8 = undefined;
+            var name_writer: std.Io.Writer = .fixed(&hex);
+            asset.id.format(&name_writer) catch continue;
+            const key = name_writer.buffered();
+
+            for (builder.entries.items) |existing| {
+                if (std.mem.eql(u8, existing.name, key)) break;
+            } else {
+                // A missing file is worth knowing about but not worth aborting
+                // the export over, same as a missing script.
+                const bytes = std.Io.Dir.cwd().readFileAlloc(io, asset.path, a, .limited(64 << 20)) catch continue;
+                try builder.add(gpa, try a.dupe(u8, key), bytes);
+            }
+        }
+    }
 }
 
 /// Adds every `script/source` a scene names.
@@ -449,6 +508,67 @@ test "a bundle path already ending in .app is not doubled" {
         error.FileNotFound,
         tmp.dir.access(io, "Game.app.app/Contents/MacOS/Game", .{}),
     );
+}
+
+test "an asset a scene references is packed under its id" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "runtime", .data = "PRETEND EXECUTABLE" });
+    try tmp.dir.createDirPath(io, "art");
+    try tmp.dir.writeFile(io, .{ .sub_path = "art/tile.png", .data = "PRETEND PNG" });
+
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+    const art_path = try std.fs.path.join(gpa, &.{ root_path, "art" });
+    defer gpa.free(art_path);
+
+    // The id has to exist before a scene can name it, which is exactly the
+    // order the editor works in: import, then reference.
+    var library: strata.assets.Library = .init(gpa);
+    defer library.deinit();
+    var prng: std.Random.DefaultPrng = .init(0x5EED);
+    var rng = prng.random();
+    _ = try strata.assets.scan(&library, io, .cwd(), art_path, &rng);
+    try testing.expectEqual(@as(usize, 1), library.count());
+    const asset = library.assets.items[0];
+
+    const scene_text = try std.fmt.allocPrint(gpa,
+        \\[node type="Sprite2D" name="Root"]
+        \\sprite2d/texture = asset("{f}")
+        \\
+    , .{asset.id});
+    defer gpa.free(scene_text);
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.tscn", .data = scene_text });
+
+    const runtime_path = try tmp.dir.realPathFileAlloc(io, "runtime", gpa);
+    defer gpa.free(runtime_path);
+    const scene_path = try tmp.dir.realPathFileAlloc(io, "main.tscn", gpa);
+    defer gpa.free(scene_path);
+    const out_path = try std.fs.path.join(gpa, &.{ std.fs.path.dirname(runtime_path).?, "game" });
+    defer gpa.free(out_path);
+
+    const report = try run(gpa, io, .{
+        .runtime_path = runtime_path,
+        .scenes = &.{scene_path},
+        .output_path = out_path,
+        .assets_dir = art_path,
+        .sign = false,
+    });
+    // Boot, scene, texture.
+    try testing.expectEqual(@as(usize, 3), report.entries);
+
+    var mounted = (try pack.openAppended(gpa, io, .cwd(), out_path)).?;
+    defer mounted.deinit();
+
+    // Keyed by id, not by path: an exported game has no `art/` to look in.
+    var hex: [17]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&hex);
+    try asset.id.format(&writer);
+    try testing.expectEqualStrings("PRETEND PNG", mounted.get(writer.buffered()).?);
+    try testing.expect(mounted.get("art/tile.png") == null);
 }
 
 test "exporting without scenes is refused" {

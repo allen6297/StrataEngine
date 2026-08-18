@@ -23,6 +23,16 @@ pub fn build(b: *std.Build) void {
     });
     mod.linkLibrary(sdl_lib);
 
+    // stb_image, vendored: one public-domain C file, no build machinery. Zig's
+    // standard library has no image decoder, and a whole satellite library
+    // built for every target is a lot of surface for "decode a PNG".
+    mod.addCSourceFile(.{
+        .file = b.path("src/engine/assets/stb_image.c"),
+        .flags = &.{"-std=c99"},
+    });
+    mod.addIncludePath(b.path("src/engine/assets"));
+    mod.link_libc = true;
+
     // Scripting is optional at compile time: the engine has to build whether or
     // not RoseGold is available, since it is a separate project that may be
     // absent, unpushed, or mid-rewrite.

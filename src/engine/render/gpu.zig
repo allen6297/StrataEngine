@@ -14,9 +14,12 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const assets = @import("../assets.zig");
 const math = @import("../math.zig");
 const platform = @import("../platform.zig");
 const render = @import("../render.zig");
+
+const AssetId = assets.AssetId;
 
 const c = platform.c;
 
@@ -53,6 +56,17 @@ const Vertex = extern struct {
     g: f32,
     b: f32,
     a: f32,
+    u: f32,
+    v: f32,
+};
+
+/// A run of vertices sharing one texture. Quads come out of the draw list in
+/// pool order, so runs form naturally where consecutive quads agree; sorting
+/// to minimise them is a later optimisation, not a correctness matter.
+const Batch = struct {
+    texture: AssetId,
+    first: u32,
+    count: u32,
 };
 
 const vertices_per_quad = 6;
@@ -69,6 +83,19 @@ pub const Renderer = struct {
     capacity: u32 = 0,
 
     staging: std.ArrayList(Vertex) = .empty,
+    batches: std.ArrayList(Batch) = .empty,
+
+    /// Uploaded textures, by asset id.
+    textures: std.AutoHashMapUnmanaged(AssetId, *c.SDL_GPUTexture) = .empty,
+    sizes: std.AutoHashMapUnmanaged(AssetId, math.Vec2) = .empty,
+    /// Ids that failed to load. Remembered so a broken texture is reported
+    /// once rather than retried every frame.
+    failed: std.AutoHashMapUnmanaged(AssetId, void) = .empty,
+
+    /// A single opaque white pixel, sampled by untextured quads so one
+    /// pipeline can draw everything.
+    white: *c.SDL_GPUTexture,
+    sampler: *c.SDL_GPUSampler,
 
     pub fn init(gpa: Allocator, window: *platform.Window) Error!Renderer {
         const device = c.SDL_CreateGPUDevice(
@@ -89,18 +116,46 @@ pub const Renderer = struct {
         defer c.SDL_ReleaseGPUShader(device, fragment);
 
         const pipeline = try createPipeline(device, window.handle, vertex, fragment);
+        errdefer c.SDL_ReleaseGPUGraphicsPipeline(device, pipeline);
 
-        return .{
+        var sampler_info = c.SDL_GPUSamplerCreateInfo{
+            // Nearest by default: pixel art is the common case for a 2D engine,
+            // and smoothing it is the wrong answer more often than not.
+            .min_filter = c.SDL_GPU_FILTER_NEAREST,
+            .mag_filter = c.SDL_GPU_FILTER_NEAREST,
+            .address_mode_u = c.SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+            .address_mode_v = c.SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+            .address_mode_w = c.SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+        };
+        const sampler = c.SDL_CreateGPUSampler(device, &sampler_info) orelse
+            return error.PipelineCreationFailed;
+        errdefer c.SDL_ReleaseGPUSampler(device, sampler);
+
+        var self: Renderer = .{
             .gpa = gpa,
             .device = device,
             .window = window.handle,
             .pipeline = pipeline,
+            .white = undefined,
+            .sampler = sampler,
         };
+        self.white = try self.uploadPixels(1, 1, &.{ 0xff, 0xff, 0xff, 0xff });
+        return self;
     }
 
     pub fn deinit(self: *Renderer) void {
         if (self.vertex_buffer) |b| c.SDL_ReleaseGPUBuffer(self.device, b);
         if (self.transfer) |t| c.SDL_ReleaseGPUTransferBuffer(self.device, t);
+
+        var it = self.textures.valueIterator();
+        while (it.next()) |texture| c.SDL_ReleaseGPUTexture(self.device, texture.*);
+        self.textures.deinit(self.gpa);
+        self.sizes.deinit(self.gpa);
+        self.failed.deinit(self.gpa);
+        self.batches.deinit(self.gpa);
+
+        c.SDL_ReleaseGPUTexture(self.device, self.white);
+        c.SDL_ReleaseGPUSampler(self.device, self.sampler);
         c.SDL_ReleaseGPUGraphicsPipeline(self.device, self.pipeline);
         c.SDL_ReleaseWindowFromGPUDevice(self.device, self.window);
         c.SDL_DestroyGPUDevice(self.device);
@@ -178,7 +233,19 @@ pub const Renderer = struct {
             c.SDL_BindGPUGraphicsPipeline(pass, self.pipeline);
             var binding = c.SDL_GPUBufferBinding{ .buffer = self.vertex_buffer.?, .offset = 0 };
             c.SDL_BindGPUVertexBuffers(pass, 0, &binding, 1);
-            c.SDL_DrawGPUPrimitives(pass, @intCast(self.staging.items.len), 1, 0, 0);
+
+            for (self.batches.items) |batch| {
+                // An untextured quad, or one whose texture failed to load,
+                // samples the white pixel — so it draws as its tint rather
+                // than vanishing.
+                const texture = self.textures.get(batch.texture) orelse self.white;
+                var sampler_binding = c.SDL_GPUTextureSamplerBinding{
+                    .texture = texture,
+                    .sampler = self.sampler,
+                };
+                c.SDL_BindGPUFragmentSamplers(pass, 0, &sampler_binding, 1);
+                c.SDL_DrawGPUPrimitives(pass, batch.count, 1, batch.first, 0);
+            }
         }
 
         c.SDL_EndGPURenderPass(pass);
@@ -287,9 +354,18 @@ pub const Renderer = struct {
     /// because screen y grows downward and NDC y grows up.
     fn buildVertices(self: *Renderer, list: *const render.DrawList, viewport: math.Vec2) !void {
         self.staging.clearRetainingCapacity();
+        self.batches.clearRetainingCapacity();
         if (viewport.x <= 0 or viewport.y <= 0) return;
 
         try self.staging.ensureTotalCapacity(self.gpa, list.quads.items.len * vertices_per_quad);
+
+        // Corners run around the rectangle, so UVs follow the same order.
+        const corner_uvs = [4]math.Vec2{
+            .{ .x = 0, .y = 0 },
+            .{ .x = 1, .y = 0 },
+            .{ .x = 1, .y = 1 },
+            .{ .x = 0, .y = 1 },
+        };
 
         for (list.quads.items) |quad| {
             var ndc: [4]Vertex = undefined;
@@ -301,14 +377,120 @@ pub const Renderer = struct {
                     .g = quad.color.g,
                     .b = quad.color.b,
                     .a = quad.color.a,
+                    .u = corner_uvs[i].x,
+                    .v = corner_uvs[i].y,
                 };
             }
-            // Corners are ordered around the rectangle, so the two triangles
-            // are 0-1-2 and 0-2-3.
+
+            const first: u32 = @intCast(self.staging.items.len);
+            // Two triangles: 0-1-2 and 0-2-3.
             for ([_]usize{ 0, 1, 2, 0, 2, 3 }) |i| {
                 self.staging.appendAssumeCapacity(ndc[i]);
             }
+
+            // Extend the open batch when the texture matches, rather than
+            // emitting a draw call per quad.
+            if (self.batches.items.len > 0) {
+                const last = &self.batches.items[self.batches.items.len - 1];
+                if (last.texture == quad.texture) {
+                    last.count += vertices_per_quad;
+                    continue;
+                }
+            }
+            try self.batches.append(self.gpa, .{
+                .texture = quad.texture,
+                .first = first,
+                .count = vertices_per_quad,
+            });
         }
+    }
+
+    /// Uploads RGBA pixels as a texture.
+    fn uploadPixels(self: *Renderer, width: u32, height: u32, pixels: []const u8) Error!*c.SDL_GPUTexture {
+        var info = c.SDL_GPUTextureCreateInfo{
+            .type = c.SDL_GPU_TEXTURETYPE_2D,
+            .format = c.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+            .usage = c.SDL_GPU_TEXTUREUSAGE_SAMPLER,
+            .width = width,
+            .height = height,
+            .layer_count_or_depth = 1,
+            .num_levels = 1,
+            .sample_count = c.SDL_GPU_SAMPLECOUNT_1,
+        };
+        const texture = c.SDL_CreateGPUTexture(self.device, &info) orelse
+            return error.BufferCreationFailed;
+        errdefer c.SDL_ReleaseGPUTexture(self.device, texture);
+
+        var transfer_info = c.SDL_GPUTransferBufferCreateInfo{
+            .usage = c.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
+            .size = @intCast(pixels.len),
+        };
+        const staging = c.SDL_CreateGPUTransferBuffer(self.device, &transfer_info) orelse
+            return error.BufferCreationFailed;
+        defer c.SDL_ReleaseGPUTransferBuffer(self.device, staging);
+
+        const mapped = c.SDL_MapGPUTransferBuffer(self.device, staging, false) orelse
+            return error.BufferCreationFailed;
+        @memcpy(@as([*]u8, @ptrCast(mapped))[0..pixels.len], pixels);
+        c.SDL_UnmapGPUTransferBuffer(self.device, staging);
+
+        const cmd = c.SDL_AcquireGPUCommandBuffer(self.device) orelse
+            return error.BufferCreationFailed;
+        const copy = c.SDL_BeginGPUCopyPass(cmd) orelse return error.BufferCreationFailed;
+        var source = c.SDL_GPUTextureTransferInfo{
+            .transfer_buffer = staging,
+            .offset = 0,
+            .pixels_per_row = width,
+            .rows_per_layer = height,
+        };
+        var destination = c.SDL_GPUTextureRegion{
+            .texture = texture,
+            .w = width,
+            .h = height,
+            .d = 1,
+        };
+        c.SDL_UploadToGPUTexture(copy, &source, &destination, false);
+        c.SDL_EndGPUCopyPass(copy);
+        _ = c.SDL_SubmitGPUCommandBuffer(cmd);
+
+        return texture;
+    }
+
+    /// Decodes and uploads an asset's image the first time it is drawn.
+    ///
+    /// Loading lazily rather than up front means a scene only pays for what it
+    /// actually shows, and a texture that fails is remembered so the failure is
+    /// reported once instead of every frame.
+    pub fn loadTexture(self: *Renderer, id: AssetId, bytes: []const u8) !void {
+        if (id == .none) return;
+        if (self.textures.contains(id) or self.failed.contains(id)) return;
+
+        var decoded = assets.image.decode(bytes) catch |err| {
+            try self.failed.put(self.gpa, id, {});
+            return err;
+        };
+        defer decoded.deinit();
+
+        const texture = self.uploadPixels(decoded.width, decoded.height, decoded.pixels) catch |err| {
+            try self.failed.put(self.gpa, id, {});
+            return err;
+        };
+        try self.textures.put(self.gpa, id, texture);
+        try self.sizes.put(self.gpa, id, .{
+            .x = @floatFromInt(decoded.width),
+            .y = @floatFromInt(decoded.height),
+        });
+    }
+
+    /// A `TextureSizes` backed by what this renderer has loaded, so sprites
+    /// with no explicit size draw at their natural dimensions.
+    pub fn textureSizes(self: *Renderer) render.TextureSizes {
+        return .{ .ctx = self, .lookup = lookupSize };
+    }
+
+    fn lookupSize(ctx: ?*anyopaque, id: AssetId) ?math.Vec2 {
+        const self: *Renderer = @ptrCast(@alignCast(ctx.?));
+        return self.sizes.get(id);
     }
 
     fn upload(self: *Renderer, cmd: *c.SDL_GPUCommandBuffer) !void {
@@ -402,7 +584,8 @@ fn createShader(
         .entrypoint = picked.entry,
         .format = picked.format,
         .stage = if (stage == .vertex) c.SDL_GPU_SHADERSTAGE_VERTEX else c.SDL_GPU_SHADERSTAGE_FRAGMENT,
-        .num_samplers = 0,
+        // The fragment stage samples one texture; the vertex stage samples none.
+        .num_samplers = if (stage == .fragment) 1 else 0,
         .num_storage_textures = 0,
         .num_storage_buffers = 0,
         .num_uniform_buffers = 0,
@@ -434,6 +617,12 @@ fn createPipeline(
             .buffer_slot = 0,
             .format = c.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4,
             .offset = @offsetOf(Vertex, "r"),
+        },
+        .{
+            .location = 2,
+            .buffer_slot = 0,
+            .format = c.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
+            .offset = @offsetOf(Vertex, "u"),
         },
     };
 
@@ -511,8 +700,11 @@ test "a quad becomes two triangles in NDC" {
         .device = undefined,
         .window = undefined,
         .pipeline = undefined,
+        .white = undefined,
+        .sampler = undefined,
     };
     defer renderer.staging.deinit(gpa);
+    defer renderer.batches.deinit(gpa);
 
     try renderer.buildVertices(&list, .{ .x = 100, .y = 100 });
     try std.testing.expectEqual(@as(usize, 6), renderer.staging.items.len);
@@ -544,8 +736,11 @@ test "an empty draw list produces no vertices" {
         .device = undefined,
         .window = undefined,
         .pipeline = undefined,
+        .white = undefined,
+        .sampler = undefined,
     };
     defer renderer.staging.deinit(gpa);
+    defer renderer.batches.deinit(gpa);
 
     try renderer.buildVertices(&list, .{ .x = 800, .y = 600 });
     try std.testing.expectEqual(@as(usize, 0), renderer.staging.items.len);

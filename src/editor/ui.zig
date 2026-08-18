@@ -33,6 +33,7 @@ const ComponentInfo = strata.scene.registry.ComponentInfo;
 const FieldKind = strata.scene.registry.FieldKind;
 const Value = strata.scene.Value;
 const render = strata.render;
+const assets = strata.assets;
 const Vec2 = strata.math.Vec2;
 
 const indent_per_level = 14;
@@ -84,6 +85,15 @@ pub const Editor = struct {
     /// not saved with the scene.
     camera: render.Camera2D = .{},
     draw_list: render.DrawList = .empty,
+    /// Assets found under the project's art directory. Scanned once at
+    /// startup, which is also what mints ids for anything not yet imported.
+    library: assets.Library,
+    /// Decoded pixels per asset, kept alive for the editor's lifetime because
+    /// dvui's texture cache keys on the pointer.
+    images: std.AutoHashMapUnmanaged(assets.AssetId, assets.image.Image) = .empty,
+    /// Assets that failed to load. Remembered so a broken file is reported
+    /// once rather than every frame.
+    broken: std.AutoHashMapUnmanaged(assets.AssetId, void) = .empty,
 
     /// Backs the output panel. Not per-frame: messages have to outlive the
     /// frame that produced them.
@@ -124,6 +134,7 @@ pub const Editor = struct {
             .tree = tree,
             .doc = doc,
             .layout = layout,
+            .library = .init(gpa),
             .scratch = .init(gpa),
             .log_arena = .init(gpa),
         };
@@ -134,9 +145,65 @@ pub const Editor = struct {
         self.rows.deinit(self.gpa);
         self.messages.deinit(self.gpa);
         self.draw_list.deinit(self.gpa);
+        var it = self.images.valueIterator();
+        while (it.next()) |img| img.deinit();
+        self.images.deinit(self.gpa);
+        self.broken.deinit(self.gpa);
+        self.library.deinit();
         self.log_arena.deinit();
         self.scratch.deinit();
         self.* = undefined;
+    }
+
+    /// Imports everything under `dir`, minting ids for files that do not have
+    /// one yet. Called once at startup: an id has to exist before a texture can
+    /// be referenced from a scene.
+    pub fn scanAssets(self: *Editor, dir: []const u8, rng: *std.Random) void {
+        const result = assets.scan(&self.library, self.io, .cwd(), dir, rng) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => {
+                self.log("asset scan failed: {s}", .{@errorName(err)});
+                return;
+            },
+        };
+        if (result.imported > 0) self.log("imported {d} new asset(s)", .{result.imported});
+    }
+
+    /// Decoded pixels for an asset, loading it on first use.
+    ///
+    /// Null for anything that will not decode, so the caller can fall back to
+    /// drawing an untextured quad rather than nothing at all.
+    fn image(self: *Editor, id: assets.AssetId) ?*const assets.image.Image {
+        if (self.images.getPtr(id)) |existing| return existing;
+        if (self.broken.contains(id)) return null;
+
+        const failed = blk: {
+            const asset = self.library.find(id) orelse break :blk true;
+            const bytes = std.Io.Dir.cwd().readFileAlloc(
+                self.io,
+                asset.path,
+                self.gpa,
+                .limited(64 << 20),
+            ) catch break :blk true;
+            defer self.gpa.free(bytes);
+
+            const decoded = assets.image.decode(bytes) catch {
+                self.log("{s}: {s}", .{ asset.path, assets.image.lastError() });
+                break :blk true;
+            };
+            self.images.put(self.gpa, id, decoded) catch {
+                var owned = decoded;
+                owned.deinit();
+                break :blk true;
+            };
+            break :blk false;
+        };
+
+        if (failed) {
+            self.broken.put(self.gpa, id, {}) catch {};
+            return null;
+        }
+        return self.images.getPtr(id);
     }
 
     /// Appends a line to the output panel. Silently drops the message if it
@@ -621,14 +688,24 @@ fn viewportPanel(ed: *Editor) Allocator.Error!void {
 
     drawGrid(ed, rect, viewport, scale);
 
-    try ed.draw_list.build(ed.gpa, ed.world, ed.camera, viewport);
+    try ed.draw_list.buildWith(ed.gpa, ed.world, ed.camera, viewport, .{
+        .ctx = ed,
+        .lookup = textureSize,
+    });
     for (ed.draw_list.quads.items) |quad| {
-        fillQuad(quad.corners, rect, scale, .{
+        const color: dvui.Color = .{
             .r = channel(quad.color.r),
             .g = channel(quad.color.g),
             .b = channel(quad.color.b),
             .a = channel(quad.color.a),
-        });
+        };
+        if (quad.texture != .none) {
+            if (ed.image(quad.texture)) |img| {
+                texturedQuad(quad.corners, rect, scale, color, img);
+                continue;
+            }
+        }
+        fillQuad(quad.corners, rect, scale, color);
     }
 
     outlineSelection(ed, rect, viewport, scale);
@@ -638,6 +715,59 @@ fn viewportPanel(ed: *Editor) Allocator.Error!void {
         ed.draw_list.culled,
         ed.camera.zoom,
     }, .{ .font = captionFont(), .color_text = .{ .r = 0x99, .g = 0x99, .b = 0xa0 } });
+}
+
+/// Sizes for `DrawList.buildWith`. A sprite with no explicit size draws at the
+/// texture's own dimensions, so this has to load the image before layout — the
+/// same load the draw below would do anyway.
+fn textureSize(ctx: ?*anyopaque, id: assets.AssetId) ?Vec2 {
+    const ed: *Editor = @ptrCast(@alignCast(ctx.?));
+    const img = ed.image(id) orelse return null;
+    return .{ .x = @floatFromInt(img.width), .y = @floatFromInt(img.height) };
+}
+
+/// Draws a quad with its texture mapped over it.
+///
+/// Two triangles rather than dvui's image widget, because the corners are
+/// already in screen space and may be rotated — a widget rect could not
+/// express that.
+fn texturedQuad(
+    corners: [4]Vec2,
+    rect: dvui.Rect.Physical,
+    scale: f32,
+    color: dvui.Color,
+    img: *const assets.image.Image,
+) void {
+    // Nearest, to match the runtime's sampler: pixel art scaled up should stay
+    // crisp in the editor and in the game alike.
+    const source: dvui.Texture.ImageSource = .{ .pixels = .{
+        .rgba = img.pixels,
+        .width = img.width,
+        .height = img.height,
+        .interpolation = .nearest,
+    } };
+    const texture = source.getTexture() catch return;
+
+    var builder: dvui.Triangles.Builder = dvui.Triangles.Builder.init(
+        dvui.currentWindow().lifo(),
+        4,
+        6,
+    ) catch return;
+    defer builder.deinit(dvui.currentWindow().lifo());
+
+    // Corner order is top-left, top-right, bottom-right, bottom-left, which is
+    // also the UV order.
+    const uvs = [4][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 1, 1 }, .{ 0, 1 } };
+    for (corners, uvs) |corner, uv| {
+        builder.appendVertex(.{
+            .pos = toScreen(corner, rect, scale),
+            .col = .fromColor(color),
+            .uv = uv,
+        });
+    }
+    builder.appendTriangles(&.{ 0, 1, 2, 0, 2, 3 });
+
+    dvui.renderTriangles(builder.build_unowned(), texture) catch {};
 }
 
 fn channel(v: f32) u8 {
@@ -919,7 +1049,8 @@ fn fieldRow(
     switch (kind) {
         .entity => try referenceField(ed, id, e, info, index),
         .bool => try boolField(ed, id, e, info, index),
-        .string, .asset => try readOnlyField(ed, e, info, index),
+        .asset => try assetField(ed, id, e, info, index),
+        .string => try readOnlyField(ed, e, info, index),
         .int, .uint => try intField(ed, id, e, info, index),
         .float => try scalarField(ed, id, e, info, index),
         .vec2 => try tupleField(ed, id, e, info, index, 2),
@@ -1037,6 +1168,48 @@ fn readOnlyField(ed: *Editor, e: Entity, info: *const ComponentInfo, index: usiz
         .expand = .horizontal,
         .gravity_y = 0.5,
     });
+}
+
+/// Picks an asset from the project library.
+///
+/// A dropdown of paths rather than a text box of ids: the id is what gets
+/// stored, but nobody can pick one out of a hex string.
+fn assetField(ed: *Editor, id: NodeId, e: Entity, info: *const ComponentInfo, index: usize) Allocator.Error!void {
+    const current = info.getField(ed.world, e, index) catch return;
+    const current_id = current.asset;
+
+    const scratch = ed.scratch.allocator();
+    var labels: std.ArrayList([]const u8) = .empty;
+    var ids: std.ArrayList(assets.AssetId) = .empty;
+
+    // Index 0 clears the field, so a sprite can go back to untextured without
+    // hand-editing the scene.
+    try labels.append(scratch, "(none)");
+    try ids.append(scratch, .none);
+
+    var chosen: usize = 0;
+    for (ed.library.assets.items) |asset| {
+        if (asset.kind != .texture) continue;
+        if (asset.id == current_id) chosen = ids.items.len;
+        try labels.append(scratch, asset.path);
+        try ids.append(scratch, asset.id);
+    }
+
+    // An id the library does not know about — a scene from another project, or
+    // an asset that was deleted. Shown rather than silently reset to (none),
+    // because dropping it would lose the reference on the next save.
+    if (current_id != .none and chosen == 0) {
+        chosen = ids.items.len;
+        try labels.append(scratch, try std.fmt.allocPrint(scratch, "missing ({f})", .{current_id}));
+        try ids.append(scratch, current_id);
+    }
+
+    if (dvui.dropdown(@src(), labels.items, .{ .choice = &chosen }, .{}, .{
+        .id_extra = fieldKey(info, index, 1),
+        .expand = .horizontal,
+    })) {
+        ed.doc.setField(id, info.name, info.fields[index].name, .{ .asset = ids.items[chosen] }) catch {};
+    }
 }
 
 fn addComponentSection(ed: *Editor, id: NodeId, e: Entity) Allocator.Error!void {

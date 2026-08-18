@@ -1,0 +1,16 @@
+[node type="Node2D" name="World"]
+
+[node type="ColorRect" name="Ground" parent="."]
+transform2d/position = (140, 0)
+colorrect/size = (220, 220)
+colorrect/color = (0.9, 0.9, 0.1, 1)
+
+[node type="Sprite2D" name="Quadrants" parent="."]
+transform2d/position = (-140, 0)
+transform2d/scale = (6, 6)
+sprite2d/texture = asset("6a3152814ac020c8")
+
+[node type="Sprite2D" name="DotOverGround" parent="."]
+transform2d/position = (140, 0)
+transform2d/scale = (6, 6)
+sprite2d/texture = asset("394d0f46c677cdfc")

@@ -174,7 +174,7 @@ Text, flat, `.tscn`-shaped. One section per node, one line per property:
 ```
 [node type="Sprite2D" name="Player" parent="."]
 transform2d/position = (0, 32)
-sprite/texture = asset("a3f9e2c1")
+sprite2d/texture = asset("a3f9e2c1")
 ```
 
 Flat is the whole point. A nested format reindents an entire block when a
@@ -218,10 +218,18 @@ functions over plain data, and none of them need a GPU to check.
 
 The first renderable is `ColorRect`, a solid rectangle centred on its
 node. Centred rather than corner-anchored so rotation and scale behave
-the way a transform gizmo will imply. It is a rectangle rather than a
-sprite because nothing can reference a texture yet — `AssetId` has no
-import pipeline behind it. `Sprite2D` arrives with that and slots into the
-same list.
+the way a transform gizmo will imply.
+
+`Sprite2D` is the same quad with a texture and a tint. Leaving its size at
+zero draws the texture at its own pixel dimensions, which is what makes a
+sprite usable without typing numbers in; that means the draw list needs to
+know texture sizes at layout time, so it takes a `TextureSizes` lookup and
+each backend supplies its own. A quad carries an `AssetId` rather than a
+backend handle, so the list stays free of anything GPU-shaped. The SDL_GPU
+pass groups consecutive quads sharing a texture into batches and binds
+once per batch; untextured quads sample a 1x1 white texture, which keeps
+one pipeline for both. Sampling is nearest in both backends — pixel art
+scaled up should look the same in the editor and in the game.
 
 There are now two backends, which is what makes the draw list an
 abstraction rather than a detour. The editor viewport submits through
@@ -342,9 +350,35 @@ The screenshot is taken between rendering and presenting. Reading pixels
 back afterwards returns whatever the buffer swap left behind, which is
 either the previous frame or nothing at all.
 
+## | Assets
+
+Scanning the project directory mints an ID for anything with a recognised
+extension and writes it to a `.import` sidecar next to the file. The
+sidecar is the record: a rescan reads it back rather than minting again,
+so an ID is assigned once and then survives renames, moves, and rescans.
+A sidecar that will not parse is an error rather than a cue to re-mint —
+silently issuing a new ID would break every scene already pointing at the
+old one, which is the exact failure the sidecar exists to prevent.
+
+IDs are 64-bit and random. Random rather than sequential because two
+people adding assets on separate branches must not collide, and hashing
+the path would defeat the point by tying the ID back to the location.
+
+Decoding is stb_image, vendored and compiled with `STB_IMAGE_STATIC`
+behind a `strata_image_*` wrapper: dvui vendors its own copy, and without
+static linkage the two collide at link time. Image bytes are untrusted —
+they come from a project directory or a pack — so a bad file returns an
+error and the sprite falls back to an untextured quad rather than taking
+the process down.
+
+In a pack, assets are keyed by ID, not by path. The project layout is a
+development detail; an exported game should not depend on `art/` having
+existed. The export walks each scene for `asset(...)` values and packs
+only what is referenced, so an unused file costs nothing.
+
 ## | Pack file
 
-One blob holding named entries — scenes now, assets and compiled bytecode
+One blob holding named entries — scenes and assets now, compiled bytecode
 later. Read whole and indexed, so a lookup is a slice rather than a copy.
 
     magic   "STRATAPK"      8 bytes

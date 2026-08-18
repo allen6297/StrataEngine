@@ -1,0 +1,27 @@
+[node type="Node2D" name="World"]
+
+[node type="ColorRect" name="Ground" parent="."]
+transform2d/position = (0, 200)
+colorrect/size = (600, 60)
+colorrect/color = (0.3, 0.7, 0.35, 1)
+
+[node type="Sprite2D" name="Tile" parent="."]
+transform2d/position = (-170, 0)
+transform2d/scale = (3, 3)
+sprite2d/texture = asset("da0558a7e4b6d8f2")
+
+[node type="Sprite2D" name="Rotated" parent="."]
+transform2d/rotation = 0.4
+transform2d/scale = (2, 2)
+sprite2d/texture = asset("da0558a7e4b6d8f2")
+
+[node type="Sprite2D" name="Tinted" parent="."]
+transform2d/position = (170, -60)
+transform2d/scale = (2, 2)
+sprite2d/texture = asset("da0558a7e4b6d8f2")
+sprite2d/color = (0.4, 1, 0.5, 1)
+
+[node type="Sprite2D" name="Dot" parent="."]
+transform2d/position = (170, 70)
+transform2d/scale = (3, 3)
+sprite2d/texture = asset("394d0f46c677cdfc")
