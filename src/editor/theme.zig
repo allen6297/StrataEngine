@@ -60,6 +60,11 @@ pub const strata: Theme = .{
     .name = "Strata Dark",
     .dark = true,
 
+    // Borrowed from a builtin rather than embedded again: the font lookups
+    // below name families, and a theme that names a family it does not carry
+    // makes dvui fall back and warn on every start.
+    .embedded_fonts = Theme.builtin.adwaita_dark.embedded_fonts,
+
     .font_body = .find(.{ .family = "Vera Sans" }),
     .font_heading = .find(.{ .family = "Vera Sans", .weight = .bold }),
     .font_title = .find(.{ .family = "Vera Sans", .size = Font.DefaultSize + 2 }),

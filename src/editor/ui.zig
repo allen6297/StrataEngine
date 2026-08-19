@@ -696,41 +696,46 @@ pub fn playScene(ed: *Editor) void {
 
 /// Ends the playtest.
 ///
-/// Killing and then waiting, in that order: `wait` alone would block until the
-/// player closed the window, which is the thing the whole spawn-don't-run
-/// arrangement exists to avoid. Waiting after the kill is what reaps the
-/// child, so a session of playtests no longer leaves a trail of dead
-/// processes.
+/// `kill` is the whole job: it signals the child, blocks until it dies, and
+/// cleans up. Following it with `wait` — which is what this did first — trips
+/// an assert, because `kill` has already nulled the id it asserts on.
 pub fn stopScene(ed: *Editor) void {
     var child = ed.running orelse return;
     ed.running = null;
 
     child.kill(ed.io);
-    _ = child.wait(ed.io) catch {};
     ed.log("stopped", .{});
 }
 
-/// Notices a playtest that ended on its own, so the button goes back to Play
-/// without anyone clicking Stop.
+/// Notices a playtest that ended on its own, so the transport goes back to
+/// Play without anyone clicking Stop.
 ///
-/// Signal zero is the portable "does this process exist" check: it runs the
-/// permission and existence tests and delivers nothing. There is no
-/// non-blocking wait in this standard library, so this is the honest way to
-/// ask once a frame.
+/// This asked `kill(pid, 0)` first, which was wrong in exactly the case it
+/// existed for: a child that has exited but not been reaped is a zombie, the
+/// pid still resolves, and the signal-zero probe reports it alive forever.
+/// `waitpid` with WNOHANG is the question actually being asked — has this
+/// child terminated — and answers it without blocking.
+///
+/// Reaping here rather than through `Child.wait` means the `Child` must be
+/// dropped immediately: its pid is now free for the OS to reuse, and killing
+/// it later could signal an unrelated process.
 fn pollPlaytest(ed: *Editor) void {
+    if (@import("builtin").os.tag == .windows) return;
+
     const child = ed.running orelse return;
     const id = child.id orelse {
         ed.running = null;
         return;
     };
-    if (@import("builtin").os.tag == .windows) return;
 
-    std.posix.kill(id, @enumFromInt(0)) catch {
-        // Gone, but still a zombie until someone waits on it.
-        var owned = ed.running.?;
+    var status: c_int = 0;
+    // Zero means still running; the pid means it terminated and has now been
+    // collected. Anything else is an error this has no answer for, and
+    // leaving the transport alone is the safe response.
+    if (std.c.waitpid(id, &status, std.c.W.NOHANG) == id) {
         ed.running = null;
-        _ = owned.wait(ed.io) catch {};
-    };
+        ed.log("playtest ended", .{});
+    }
 }
 
 /// Whether a playtest is running right now.
