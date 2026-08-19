@@ -50,6 +50,12 @@ pub const danger: Color = .{ .r = 0xe0, .g = 0x5c, .b = 0x50 };
 /// starts something rather than changing it.
 pub const go: Color = .{ .r = 0x5c, .g = 0xc9, .b = 0x76 };
 
+/// The mode sidebar. Darker than a panel so the edge of the window reads as
+/// chrome rather than as another panel competing for attention.
+pub const sidebar_fill: Color = .{ .r = 0x15, .g = 0x16, .b = 0x1a };
+/// Text on an accent fill. White fails to separate from amber.
+pub const on_accent: Color = .{ .r = 0x1a, .g = 0x16, .b = 0x0c };
+
 /// Chrome that floats over the viewport. Darker than a panel and slightly
 /// transparent, so it reads as sitting on top of the scene rather than as a
 /// hole cut in it, and the scene stays partly visible underneath.

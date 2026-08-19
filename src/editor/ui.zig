@@ -153,6 +153,32 @@ const FontCache = struct {
     }
 };
 
+/// What the central panel is showing.
+///
+/// Explicit rather than derived from scene content, which is what it was:
+/// deriving it meant a 2D scene could never be looked at in the 3D view, and
+/// there was nowhere to put a mode that is not a viewport at all.
+pub const Mode = enum {
+    two_d,
+    three_d,
+    script,
+
+    fn label(self: Mode) []const u8 {
+        return switch (self) {
+            .two_d => "2D",
+            .three_d => "3D",
+            .script => "Script",
+        };
+    }
+
+    /// What the scene suggests on open. A scene with meshes wants the 3D view;
+    /// anything else is 2D. Only a starting point — the sidebar overrides it
+    /// from then on.
+    fn forScene(world: *const World) Mode {
+        return if (world.count(render3d.MeshInstance3D) > 0) .three_d else .two_d;
+    }
+};
+
 /// Which viewport a drag belongs to.
 const Space = enum { two_d, three_d };
 
@@ -271,6 +297,16 @@ pub const Editor = struct {
     /// Where Save writes. Null until a scene has been opened or saved once.
     scene_path: ?[]const u8 = null,
 
+    /// Script sources by path, so the script view does not read a file every
+    /// frame. Owned; both key and value.
+    scripts: std.StringHashMapUnmanaged([]const u8) = .empty,
+
+    /// What the central panel shows. Seeded from the scene when one is opened.
+    mode: Mode = .two_d,
+    /// Whether `mode` has been set from the scene yet. A scene loads after the
+    /// editor is constructed, so the seed cannot happen in `init`.
+    mode_seeded: bool = false,
+
     /// Where the floating transport sat last frame, so viewport input can
     /// leave those pixels alone. One frame stale, which a bar that never moves
     /// will never notice.
@@ -383,6 +419,13 @@ pub const Editor = struct {
         self.broken.deinit(self.gpa);
         // A playtest outliving the editor would be a stray window nobody owns.
         if (self.running != null) stopScene(self);
+        var scripts = self.scripts.iterator();
+        while (scripts.next()) |entry| {
+            self.gpa.free(entry.key_ptr.*);
+            self.gpa.free(entry.value_ptr.*);
+        }
+        self.scripts.deinit(self.gpa);
+
         self.fonts.deinit();
         self.library.deinit();
         self.log_arena.deinit();
@@ -402,6 +445,33 @@ pub const Editor = struct {
             },
         };
         if (result.imported > 0) self.log("imported {d} new asset(s)", .{result.imported});
+    }
+
+    /// A script's source text, read once and kept.
+    ///
+    /// Cached because this is asked every frame the script view is open, and
+    /// a file read per frame would be the most expensive thing the editor
+    /// does for the least reason.
+    fn scriptSource(self: *Editor, path: []const u8) ?[]const u8 {
+        if (self.scripts.get(path)) |cached| return cached;
+
+        const text = std.Io.Dir.cwd().readFileAlloc(
+            self.io,
+            path,
+            self.gpa,
+            .limited(1 << 20),
+        ) catch return null;
+
+        const key = self.gpa.dupe(u8, path) catch {
+            self.gpa.free(text);
+            return null;
+        };
+        self.scripts.put(self.gpa, key, text) catch {
+            self.gpa.free(key);
+            self.gpa.free(text);
+            return null;
+        };
+        return text;
     }
 
     /// Decoded pixels for an asset, loading it on first use.
@@ -476,6 +546,13 @@ pub const Editor = struct {
 pub fn frame(ed: *Editor) Allocator.Error!void {
     _ = ed.scratch.reset(.retain_capacity);
 
+    // A scene loads after the editor is constructed, so the mode cannot be
+    // seeded in init. Once only: after that the sidebar owns it.
+    if (!ed.mode_seeded and ed.root != .none) {
+        ed.mode = Mode.forScene(ed.world);
+        ed.mode_seeded = true;
+    }
+
     // Before anything asks whether a playtest is running, so a game closed by
     // its own window button flips the transport back within a frame.
     pollPlaytest(ed);
@@ -484,6 +561,16 @@ pub fn frame(ed: *Editor) Allocator.Error!void {
     defer outer.deinit();
 
     try toolbar(ed);
+
+    // The sidebar sits beside the dockspace rather than inside it, so it
+    // cannot be dragged, closed or resized away. A control for choosing what
+    // the editor is doing should not itself be something you can lose.
+    // Closed explicitly below, before the status bar: the bar spans the whole
+    // window, and leaving it inside this row would make it a column beside
+    // the dockspace instead.
+    var body = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .both });
+
+    try modeSidebar(ed);
 
     // dvui owns the docking: dragging tabs between panels, splitting, floating
     // and closing are all its behaviour. What is ours is which panels exist,
@@ -516,6 +603,7 @@ pub fn frame(ed: *Editor) Allocator.Error!void {
     }
 
     dock.deinit();
+    body.deinit();
     try statusBar(ed);
 }
 
@@ -572,6 +660,51 @@ fn statusBar(ed: *Editor) Allocator.Error!void {
 
 fn panelInfo(id: dvui.DockingWidget.Layout.PanelId) dvui.DockingWidget.PanelInfo {
     return .{ .title = id, .closable = true };
+}
+
+// --- mode sidebar --------------------------------------------------------
+
+/// Fixed width, in logical pixels. Wide enough for the longest label and no
+/// wider: a switcher that can be dragged to any size invites being dragged to
+/// a useless one.
+const sidebar_width = 56;
+
+/// Chooses what the central panel shows.
+///
+/// Down the left edge rather than across the top: it is a mode, and modes read
+/// as a column of alternatives. It also leaves the toolbar for actions, which
+/// are a different kind of thing — the toolbar does something, the sidebar
+/// changes where you are.
+fn modeSidebar(ed: *Editor) Allocator.Error!void {
+    var bar = dvui.box(@src(), .{ .dir = .vertical }, .{
+        .min_size_content = .{ .w = sidebar_width, .h = 0 },
+        .max_size_content = .{ .w = sidebar_width, .h = 100000 },
+        .expand = .vertical,
+        .background = true,
+        .color_fill = theme.sidebar_fill,
+        .padding = .{ .x = 4, .w = 4, .y = 6 },
+    });
+    defer bar.deinit();
+
+    inline for (@typeInfo(Mode).@"enum".fields, 0..) |field, i| {
+        const mode: Mode = @enumFromInt(field.value);
+        const current = ed.mode == mode;
+
+        // The current mode is filled rather than merely outlined, because a
+        // sidebar is glanced at rather than read.
+        if (dvui.button(@src(), mode.label(), .{}, .{
+            .id_extra = i,
+            .expand = .horizontal,
+            .margin = .{ .h = 4 },
+            .padding = .{ .x = 2, .w = 2, .y = 6, .h = 6 },
+            .corners = .all(5),
+            .font = captionFont(),
+            .color_fill = if (current) theme.accent else null,
+            .color_text = if (current) theme.on_accent else theme.muted,
+        })) {
+            ed.mode = mode;
+        }
+    }
 }
 
 // --- toolbar -------------------------------------------------------------
@@ -1181,10 +1314,11 @@ fn viewportPanel(ed: *Editor) Allocator.Error!void {
     const viewport: Vec2 = .{ .x = rect.w / scale, .y = rect.h / scale };
     if (viewport.x <= 0 or viewport.y <= 0) return;
 
-    // A scene with meshes gets the 3D view. Deciding from content rather than
-    // from a mode toggle means a 3D scene is never opened into a viewport that
-    // cannot show it.
-    if (ed.world.count(render3d.MeshInstance3D) > 0) {
+    if (ed.mode == .script) {
+        try scriptView(ed);
+        return;
+    }
+    if (ed.mode == .three_d) {
         try viewport3D(ed, area.data(), rect, viewport, scale);
         return;
     }
@@ -1294,6 +1428,59 @@ fn texturedQuad(
     builder.appendTriangles(&.{ 0, 1, 2, 0, 2, 3 });
 
     dvui.renderTriangles(builder.build_unowned(), texture) catch {};
+}
+
+/// Shows the source of the selected node's script.
+///
+/// Read-only. A real editor wants editing, dirty state, and telling a running
+/// script to reload — each its own problem — and none of them are needed to
+/// answer "what does this node actually do", which is the question you have
+/// while looking at a scene.
+fn scriptView(ed: *Editor) Allocator.Error!void {
+    const e = ed.doc.entityOf(ed.selected) orelse {
+        return scriptHint(ed, "Select a node to see its script.");
+    };
+    const script = ed.world.get(strata.script.Script, e) orelse {
+        return scriptHint(ed, "This node has no script component.");
+    };
+    if (script.source.len == 0) {
+        return scriptHint(ed, "This node's script has no source file.");
+    }
+
+    const source = ed.scriptSource(script.source) orelse {
+        return scriptHint(ed, try std.fmt.allocPrint(
+            ed.scratch.allocator(),
+            "Cannot read {s}",
+            .{script.source},
+        ));
+    };
+
+    dvui.label(@src(), "{s}", .{script.source}, .{
+        .font = captionFont(),
+        .color_text = theme.muted,
+        .margin = .{ .x = 8, .y = 6, .h = 4 },
+    });
+
+    var scroll = dvui.scrollArea(@src(), .{}, .{ .expand = .both });
+    defer scroll.deinit();
+
+    // Monospace, because a script's indentation is its structure.
+    var layout = dvui.textLayout(@src(), .{}, .{
+        .expand = .both,
+        .font = dvui.themeGet().font_mono,
+        .background = false,
+    });
+    layout.addText(source, .{});
+    layout.deinit();
+}
+
+fn scriptHint(ed: *Editor, message: []const u8) Allocator.Error!void {
+    _ = ed;
+    dvui.label(@src(), "{s}", .{message}, .{
+        .gravity_x = 0.5,
+        .gravity_y = 0.5,
+        .color_text = theme.muted,
+    });
 }
 
 // --- 3D viewport ---------------------------------------------------------

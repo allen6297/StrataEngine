@@ -460,6 +460,38 @@ The screenshot is taken between rendering and presenting. Reading pixels
 back afterwards returns whatever the buffer swap left behind, which is
 either the previous frame or nothing at all.
 
+## | Modes
+
+A fixed-width sidebar down the left edge chooses what the central panel
+shows: the 2D viewport, the 3D viewport, or the selected node's script.
+
+Beside the dockspace rather than inside it, and not resizable. A control
+for choosing what the editor is doing should not be something you can
+drag to nothing, close by accident, or lose behind a tab. Down the left
+rather than across the top because it is a mode, and modes read as a
+column of alternatives — it also keeps the toolbar for actions, which are
+a different kind of thing. The toolbar does something; the sidebar changes
+where you are.
+
+The mode used to be inferred from scene content: a scene with meshes got
+the 3D viewport and everything else got 2D. That was right for never
+opening a 3D scene into a viewport that cannot show it, and wrong for
+everything else — a 2D scene could never be looked at in the 3D view, and
+there was nowhere to put a mode that is not a viewport at all. The
+inference survives as the starting point when a scene is opened, and the
+sidebar owns it from then on.
+
+Script mode is read-only. A real editor wants editing, dirty state, and
+telling a running script to reload, each its own problem, and none of them
+are needed to answer "what does this node actually do" — which is the
+question you have while looking at a scene. Source is cached per path,
+because it is asked every frame the view is open and a file read per frame
+would be the most expensive thing the editor does for the least reason.
+
+There is no shader mode. The engine has no per-material shader concept, so
+one would edit the engine's own GLSL rather than anything belonging to the
+scene, which is not what a shader tab in a scene editor means.
+
 ## | Viewport editing
 
 Click a node to select it, drag it to move it, and drag the red or green
