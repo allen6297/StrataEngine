@@ -34,6 +34,7 @@ control/offset_min = (-160, 0)
 control/offset_max = (-20, 0)
 
 [node type="Panel" name="Dialog" parent="."]
+script/source = "scenes/menu.rg"
 control/anchor_min = (0.5, 0.5)
 control/anchor_max = (0.5, 0.5)
 control/offset_min = (-180, -140)

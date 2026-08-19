@@ -25,6 +25,7 @@ const ecs = @import("ecs.zig");
 const math = @import("math.zig");
 const platform = @import("platform.zig");
 const render = @import("render.zig");
+const ui = @import("ui.zig");
 const scene = @import("scene.zig");
 const scripting = @import("scripting.zig");
 
@@ -112,6 +113,13 @@ const LiveSystem = struct {
     instances: std.ArrayList(*Instance) = .empty,
     /// Scripts that failed to load or ran into a fault and were switched off.
     failed: usize = 0,
+    /// Text a script has written into a `Label`, one owned buffer per node.
+    ///
+    /// A label's text is normally borrowed from the scene arena, which a
+    /// script cannot write into. Reusing one buffer per node rather than
+    /// appending is what keeps a score updated every frame from growing
+    /// without bound — the obvious arena would leak a string a second.
+    texts: std.AutoHashMapUnmanaged(Entity, std.ArrayList(u8)) = .empty,
 
     /// Bound to one entity. A host function gets this and nothing wider, which
     /// is what keeps a script to its own node.
@@ -175,6 +183,10 @@ const LiveSystem = struct {
     pub fn deinit(self: *LiveSystem) void {
         for (self.instances.items) |instance| self.destroy(instance);
         self.instances.deinit(self.gpa);
+
+        var texts = self.texts.valueIterator();
+        while (texts.next()) |buffer| buffer.deinit(self.gpa);
+        self.texts.deinit(self.gpa);
         self.* = undefined;
     }
 
@@ -331,7 +343,130 @@ const LiveSystem = struct {
         .{ .name = "is_key_down", .func = isKeyDown },
         // Lifetime.
         .{ .name = "destroy_self", .func = destroySelf },
+        // UI. Each comes in a plain form acting on the script's own node and
+        // an `_at` form taking a node path, because the two shapes a UI script
+        // takes are "attached to the button" and "attached to the panel,
+        // watching its buttons" — and the second is the one that keeps a menu
+        // in a single script.
+        .{ .name = "is_pressed", .func = isPressed },
+        .{ .name = "is_pressed_at", .func = isPressedAt },
+        .{ .name = "is_hovered", .func = isHovered },
+        .{ .name = "is_hovered_at", .func = isHoveredAt },
+        .{ .name = "set_text", .func = setText },
+        .{ .name = "set_text_at", .func = setTextAt },
+        .{ .name = "set_visible", .func = setVisible },
+        .{ .name = "set_visible_at", .func = setVisibleAt },
     };
+
+    /// Points a node's `Label` at an owned copy of `text`.
+    ///
+    /// Silent on failure: a script that cannot allocate should leave the old
+    /// caption up rather than take the frame down.
+    fn writeText(self: *LiveSystem, e: Entity, text: []const u8) void {
+        const label = self.world.get(render.Label, e) orelse return;
+
+        const slot = self.texts.getOrPut(self.gpa, e) catch return;
+        if (!slot.found_existing) slot.value_ptr.* = .empty;
+
+        slot.value_ptr.clearRetainingCapacity();
+        slot.value_ptr.appendSlice(self.gpa, text) catch return;
+        label.text = slot.value_ptr.items;
+    }
+
+    /// The node a path names, relative to the script's own.
+    ///
+    /// Same resolver the scene format uses for `path("...")`, so a path means
+    /// the same thing in a script as it does in a file.
+    fn nodeAt(ctx: ?*anyopaque, args: []const rg.Value) ?Entity {
+        const context: *Context = @ptrCast(@alignCast(ctx orelse return null));
+        if (args.len < 1) return null;
+        const path = rg.asStr(args[0]) orelse return null;
+        return scene.path.resolve(context.world, context.entity, path) catch null;
+    }
+
+    fn selfNode(ctx: ?*anyopaque) ?Entity {
+        const context: *Context = @ptrCast(@alignCast(ctx orelse return null));
+        return context.entity;
+    }
+
+    fn worldOf(ctx: ?*anyopaque) ?*World {
+        const context: *Context = @ptrCast(@alignCast(ctx orelse return null));
+        return context.world;
+    }
+
+    /// True for the one frame a press and its release both landed on the
+    /// button. A script polls this the way it polls a key, so a click is not
+    /// missed by a frame and not seen twice.
+    fn buttonFlag(world: *World, e: Entity, comptime field: []const u8) rg.Value {
+        const button = world.get(ui.Button, e) orelse return rg.boolValue(false);
+        return rg.boolValue(@field(button, field));
+    }
+
+    fn isPressed(ctx: ?*anyopaque, args: []const rg.Value) rg.HostError!rg.Value {
+        _ = args;
+        const world = worldOf(ctx) orelse return error.HostFailure;
+        const e = selfNode(ctx) orelse return error.HostFailure;
+        return buttonFlag(world, e, "clicked");
+    }
+
+    fn isPressedAt(ctx: ?*anyopaque, args: []const rg.Value) rg.HostError!rg.Value {
+        const world = worldOf(ctx) orelse return error.HostFailure;
+        // A path that resolves to nothing reads as "not pressed" rather than
+        // failing the script: a typo should not take the frame down, and a
+        // node can legitimately be missing while a scene is being built.
+        const e = nodeAt(ctx, args) orelse return rg.boolValue(false);
+        return buttonFlag(world, e, "clicked");
+    }
+
+    fn isHovered(ctx: ?*anyopaque, args: []const rg.Value) rg.HostError!rg.Value {
+        _ = args;
+        const world = worldOf(ctx) orelse return error.HostFailure;
+        const e = selfNode(ctx) orelse return error.HostFailure;
+        return buttonFlag(world, e, "hovered");
+    }
+
+    fn isHoveredAt(ctx: ?*anyopaque, args: []const rg.Value) rg.HostError!rg.Value {
+        const world = worldOf(ctx) orelse return error.HostFailure;
+        const e = nodeAt(ctx, args) orelse return rg.boolValue(false);
+        return buttonFlag(world, e, "hovered");
+    }
+
+    fn setText(ctx: ?*anyopaque, args: []const rg.Value) rg.HostError!rg.Value {
+        const context: *Context = @ptrCast(@alignCast(ctx orelse return error.HostFailure));
+        if (args.len != 1) return error.HostFailure;
+        const text = rg.asStr(args[0]) orelse return error.HostFailure;
+        context.system.writeText(context.entity, text);
+        return rg.nilValue();
+    }
+
+    fn setTextAt(ctx: ?*anyopaque, args: []const rg.Value) rg.HostError!rg.Value {
+        const context: *Context = @ptrCast(@alignCast(ctx orelse return error.HostFailure));
+        if (args.len != 2) return error.HostFailure;
+        const text = rg.asStr(args[1]) orelse return error.HostFailure;
+        const e = nodeAt(ctx, args) orelse return rg.nilValue();
+        context.system.writeText(e, text);
+        return rg.nilValue();
+    }
+
+    fn setVisibleFlag(world: *World, e: Entity, visible: bool) void {
+        if (world.get(ui.Control, e)) |control| control.visible = visible;
+    }
+
+    fn setVisible(ctx: ?*anyopaque, args: []const rg.Value) rg.HostError!rg.Value {
+        const world = worldOf(ctx) orelse return error.HostFailure;
+        const e = selfNode(ctx) orelse return error.HostFailure;
+        if (args.len != 1) return error.HostFailure;
+        setVisibleFlag(world, e, rg.asBool(args[0]) orelse return error.HostFailure);
+        return rg.nilValue();
+    }
+
+    fn setVisibleAt(ctx: ?*anyopaque, args: []const rg.Value) rg.HostError!rg.Value {
+        const world = worldOf(ctx) orelse return error.HostFailure;
+        if (args.len != 2) return error.HostFailure;
+        const e = nodeAt(ctx, args) orelse return rg.nilValue();
+        setVisibleFlag(world, e, rg.asBool(args[1]) orelse return error.HostFailure);
+        return rg.nilValue();
+    }
 
     fn transformOf(ctx: ?*anyopaque) ?*Transform2D {
         const context: *Context = @ptrCast(@alignCast(ctx orelse return null));
@@ -1004,4 +1139,107 @@ test "a scene with no scripts is free" {
 
     system.step(0.016);
     try testing.expectEqual(@as(usize, 0), system.failures());
+}
+
+test "a script reads a button and writes a label" {
+    if (!scripting.available) return error.SkipZigTest;
+    const gpa = testing.allocator;
+
+    var f: Fixture = .init(gpa);
+    defer f.deinit();
+
+    const panel = try f.node("menu.rg");
+    _ = try f.world.add(panel, render.Label{ .text = "idle" });
+
+    // A button on the same node, so the plain form has something to read.
+    _ = try f.world.add(panel, ui.Button{ .clicked = true, .hovered = true });
+
+    const map: MapSources = .{ .entries = &.{.{
+        .name = "menu.rg",
+        .source =
+        \\func _process(delta: float):
+        \\    if is_pressed():
+        \\        set_text("clicked")
+        ,
+    }} };
+
+    var collector: Collector = .{};
+    var system: System = .init(gpa, &f.world, .{
+        .sources = map.sources(),
+        .reporter = collector.reporter(),
+    });
+    defer system.deinit();
+
+    system.step(1.0);
+    try testing.expectEqual(@as(usize, 0), system.failures());
+    try testing.expectEqualStrings("clicked", f.world.get(render.Label, panel).?.text);
+}
+
+test "setting text every frame reuses one buffer" {
+    if (!scripting.available) return error.SkipZigTest;
+    const gpa = testing.allocator;
+
+    var f: Fixture = .init(gpa);
+    defer f.deinit();
+
+    const e = try f.node("ticker.rg");
+    _ = try f.world.add(e, render.Label{});
+
+    const map: MapSources = .{ .entries = &.{.{
+        .name = "ticker.rg",
+        .source =
+        \\var n: float = 0.0
+        \\func _process(delta: float):
+        \\    n = n + 1.0
+        \\    set_text("frame")
+        ,
+    }} };
+
+    var collector: Collector = .{};
+    var system: System = .init(gpa, &f.world, .{
+        .sources = map.sources(),
+        .reporter = collector.reporter(),
+    });
+    defer system.deinit();
+
+    // A score updated every frame is the normal case, so the buffer has to be
+    // reused rather than appended to. An arena here would leak a string a
+    // frame, which the allocator in these tests would catch only at teardown.
+    for (0..200) |_| system.step(1.0 / 60.0);
+
+    try testing.expectEqual(@as(usize, 1), system.texts.count());
+    try testing.expectEqualStrings("frame", f.world.get(render.Label, e).?.text);
+}
+
+test "a path that names nothing reads as not pressed" {
+    if (!scripting.available) return error.SkipZigTest;
+    const gpa = testing.allocator;
+
+    var f: Fixture = .init(gpa);
+    defer f.deinit();
+
+    const e = try f.node("typo.rg");
+    _ = try f.world.add(e, render.Label{ .text = "before" });
+
+    const map: MapSources = .{ .entries = &.{.{
+        .name = "typo.rg",
+        .source =
+        \\func _process(delta: float):
+        \\    if is_pressed_at("Nowhere/At/All"):
+        \\        set_text("should not happen")
+        ,
+    }} };
+
+    var collector: Collector = .{};
+    var system: System = .init(gpa, &f.world, .{
+        .sources = map.sources(),
+        .reporter = collector.reporter(),
+    });
+    defer system.deinit();
+
+    system.step(1.0);
+    // Quiet rather than a fault: a mistyped path in a menu should not switch
+    // the script off, and a node can legitimately be missing mid-build.
+    try testing.expectEqual(@as(usize, 0), system.failures());
+    try testing.expectEqualStrings("before", f.world.get(render.Label, e).?.text);
 }

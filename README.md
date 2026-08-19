@@ -1037,6 +1037,30 @@ restarts on the next frame, `looping` becomes indistinguishable from
 `autoplay`, and the queue never drains. That bug shipped past the first
 round of tests because none of them let a sound end.
 
+## | Scripting the UI
+
+A `Button` could be clicked and change colour, and nothing in a scene could
+react to it: responding meant editing the engine. The same shape as the 3D
+renderer being invisible in the editor, or `is_sensor` shipping with no way
+to observe the trigger it created.
+
+Eight host functions close it, each in a plain form acting on the script's
+own node and an `_at` form taking a node path. Two forms because a UI
+script comes in two shapes — attached to the button, or attached to the
+panel and watching its buttons — and the second is what keeps a menu in one
+script instead of one per control. Paths resolve through the same resolver
+the scene format uses for `path("...")`, so a path means the same thing in
+a script as in a file.
+
+A path that names nothing reads as "not pressed" rather than faulting. A
+typo in a menu should not switch the script off, and a node can
+legitimately be missing while a scene is being assembled.
+
+`set_text` needed somewhere to put the string: a label's text is normally
+borrowed from the scene arena, which a script cannot write into. The system
+keeps one buffer per node and overwrites it, because the obvious arena
+would leak a string per frame for something as ordinary as a score.
+
 ## | Pack file
 
 One blob holding named entries — scenes and assets now, compiled bytecode
