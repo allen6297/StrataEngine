@@ -19,6 +19,7 @@ const strata = @import("Strata");
 
 const document = @import("document.zig");
 const layout_mod = @import("layout.zig");
+const theme = @import("theme.zig");
 const ui = @import("ui.zig");
 
 const Document = document.Document;
@@ -142,10 +143,10 @@ pub fn run(gpa: Allocator, options: Options) !void {
 
     var window_open = true;
     var win = try dvui.Window.init(@src(), gpa, backend.backend(), .{
-        .theme = switch (backend.preferredColorScheme() orelse .dark) {
-            .light => dvui.Theme.builtin.adwaita_light,
-            .dark => dvui.Theme.builtin.adwaita_dark,
-        },
+        // Always dark, regardless of the system preference. The viewport shows
+        // the game's own clear colour and that is dark; a light chrome around
+        // it makes the viewport look like a hole rather than the subject.
+        .theme = theme.strata,
         .open_flag = &window_open,
     });
     defer win.deinit();

@@ -130,6 +130,11 @@ pub const Document = struct {
     groups: std.ArrayList(Group) = .empty,
     /// Number of groups currently applied. Everything at or past this is redo.
     cursor: u32 = 0,
+    /// Where `cursor` stood the last time the scene was written. Comparing the
+    /// two answers "are there unsaved changes" for free, and it answers it
+    /// correctly across undo: undoing back to the saved state is not dirty,
+    /// which a plain boolean flag would get wrong.
+    saved_cursor: u32 = 0,
     open: ?struct { start: u32, label: []const u8 } = null,
 
     pub fn init(gpa: Allocator, world: *World, tree: *Hierarchy, reg: Registry) Document {
@@ -209,6 +214,16 @@ pub const Document = struct {
     }
 
     /// Label of the action `undo` would reverse.
+    /// Whether there are edits the file does not have.
+    pub fn isDirty(self: *const Document) bool {
+        return self.cursor != self.saved_cursor;
+    }
+
+    /// Records that the current state is what is on disk.
+    pub fn markSaved(self: *Document) void {
+        self.saved_cursor = self.cursor;
+    }
+
     pub fn undoLabel(self: *const Document) ?[]const u8 {
         if (!self.canUndo()) return null;
         return self.groups.items[self.cursor - 1].label;

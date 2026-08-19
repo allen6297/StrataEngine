@@ -20,6 +20,7 @@ const strata = @import("Strata");
 
 const document = @import("document.zig");
 const layout_mod = @import("layout.zig");
+const theme = @import("theme.zig");
 const Document = document.Document;
 const NodeId = document.NodeId;
 
@@ -274,6 +275,10 @@ pub const Editor = struct {
     selected: NodeId = .none,
     /// Tree rows the user has opened. Absent means collapsed.
     expanded: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
+    /// Inspector sections the user has folded away, by component key. Folded
+    /// rather than unfolded, so a component is open until said otherwise —
+    /// the opposite would hide every field of a freshly added component.
+    folded: std.AutoHashMapUnmanaged(u64, void) = .empty,
     /// Reset every frame; holds label text and other throwaway strings.
     scratch: std.heap.ArenaAllocator,
     /// Where the viewport is looking. Editor state, not scene state — it is
@@ -357,6 +362,7 @@ pub const Editor = struct {
 
     pub fn deinit(self: *Editor) void {
         self.expanded.deinit(self.gpa);
+        self.folded.deinit(self.gpa);
         self.rows.deinit(self.gpa);
         self.messages.deinit(self.gpa);
         self.draw_list.deinit(self.gpa);
@@ -448,6 +454,11 @@ pub const Editor = struct {
         if (self.expanded.remove(id)) return;
         self.expanded.put(self.gpa, id, {}) catch {};
     }
+
+    fn toggleFold(self: *Editor, key: u64) void {
+        if (self.folded.remove(key)) return;
+        self.folded.put(self.gpa, key, {}) catch {};
+    }
 };
 
 /// One frame of editor UI. Call between `dvui.Window.begin` and `end`.
@@ -471,8 +482,8 @@ pub fn frame(ed: *Editor) Allocator.Error!void {
             .margin = dvui.Rect.all(2),
         },
     }, .{ .expand = .both });
-    defer dock.deinit();
-
+    // Closed explicitly below rather than by defer: the status bar has to be
+    // laid out after the dockspace releases the space it claimed.
     while (dock.panel()) |panel| {
         defer panel.end();
 
@@ -488,6 +499,60 @@ pub fn frame(ed: *Editor) Allocator.Error!void {
             dvui.label(@src(), "unknown panel '{s}'", .{panel.id}, .{});
         }
     }
+
+    dock.deinit();
+    try statusBar(ed);
+}
+
+/// A line along the bottom: what file this is, whether it is saved, and what
+/// is selected.
+///
+/// The file name matters because the editor can be opened on any scene and
+/// nothing else on screen says which. The unsaved marker matters because Play
+/// saves silently and closing does not warn — until there is a confirmation
+/// dialog, an honest indicator is the least this owes.
+fn statusBar(ed: *Editor) Allocator.Error!void {
+    var bar = dvui.box(@src(), .{ .dir = .horizontal }, .{
+        .expand = .horizontal,
+        .background = true,
+        .padding = .{ .x = 8, .w = 8, .y = 3, .h = 3 },
+    });
+    defer bar.deinit();
+
+    const path = ed.scene_path orelse "(unsaved scene)";
+    const dirty = ed.doc.isDirty();
+
+    dvui.label(@src(), "{s}{s}", .{ path, if (dirty) " *" else "" }, .{
+        .font = captionFont(),
+        .color_text = if (dirty) theme.accent else theme.muted,
+        .gravity_y = 0.5,
+    });
+
+    _ = dvui.spacer(@src(), .{ .expand = .horizontal });
+
+    if (ed.doc.entityOf(ed.selected)) |e| {
+        if (ed.world.get(Name, e)) |name| {
+            dvui.label(@src(), "{s}  \u{2014}  {s}", .{ name.text, name.type_name }, .{
+                .font = captionFont(),
+                .color_text = theme.muted,
+                .gravity_y = 0.5,
+            });
+        }
+    } else {
+        dvui.label(@src(), "nothing selected", .{}, .{
+            .font = captionFont(),
+            .color_text = theme.muted,
+            .gravity_y = 0.5,
+        });
+    }
+
+    _ = dvui.spacer(@src(), .{ .min_size_content = .{ .w = 16 } });
+
+    dvui.label(@src(), "{d} nodes", .{ed.world.count(Node)}, .{
+        .font = captionFont(),
+        .color_text = theme.muted,
+        .gravity_y = 0.5,
+    });
 }
 
 fn panelInfo(id: dvui.DockingWidget.Layout.PanelId) dvui.DockingWidget.PanelInfo {
@@ -504,7 +569,9 @@ fn toolbar(ed: *Editor) Allocator.Error!void {
     });
     defer bar.deinit();
 
-    if (dvui.button(@src(), "Save", .{}, .{})) {
+    // A dot rather than the usual asterisk in the title: the toolbar is the
+    // first place anyone looks, and there is no title bar to put it in.
+    if (dvui.button(@src(), if (ed.doc.isDirty()) "Save *" else "Save", .{}, .{})) {
         saveScene(ed);
     }
 
@@ -516,13 +583,13 @@ fn toolbar(ed: *Editor) Allocator.Error!void {
         try addNode(ed);
     }
 
+    // The root has no parent to survive its deletion, so deleting it would
+    // leave the editor with no scene.
     const can_delete = ed.selected != .none and ed.selected != ed.root;
-    if (dvui.button(@src(), "Delete", .{}, .{})) {
-        if (can_delete) {
-            const doomed = ed.selected;
-            ed.selected = parentOf(ed, doomed);
-            ed.doc.deleteNode(doomed) catch {};
-        }
+    if (actionButton(@src(), "Delete", can_delete, 0)) {
+        const doomed = ed.selected;
+        ed.selected = parentOf(ed, doomed);
+        ed.doc.deleteNode(doomed) catch {};
     }
 
     try panelsMenu(ed);
@@ -535,7 +602,7 @@ fn toolbar(ed: *Editor) Allocator.Error!void {
         try std.fmt.allocPrint(ed.scratch.allocator(), "Undo {s}", .{l})
     else
         "Undo";
-    if (dvui.button(@src(), undo_label, .{}, .{})) {
+    if (actionButton(@src(), undo_label, ed.doc.canUndo(), 1)) {
         ed.doc.undo() catch {};
         try pruneSelection(ed);
     }
@@ -544,10 +611,31 @@ fn toolbar(ed: *Editor) Allocator.Error!void {
         try std.fmt.allocPrint(ed.scratch.allocator(), "Redo {s}", .{l})
     else
         "Redo";
-    if (dvui.button(@src(), redo_label, .{}, .{})) {
+    if (actionButton(@src(), redo_label, ed.doc.canRedo(), 2)) {
         ed.doc.redo() catch {};
         try pruneSelection(ed);
     }
+}
+
+/// A button that reports its own unavailability.
+///
+/// dvui has no disabled state, so this dims the label and swallows the click.
+/// A button that looks live and does nothing is worse than one that looks
+/// dead: the first teaches you the editor is broken, the second teaches you
+/// why nothing happened.
+///
+/// `key` disambiguates buttons sharing a source location.
+fn actionButton(
+    src: std.builtin.SourceLocation,
+    label: []const u8,
+    enabled: bool,
+    key: u64,
+) bool {
+    const clicked = dvui.button(src, label, .{}, .{
+        .id_extra = key,
+        .color_text = if (enabled) null else theme.muted,
+    });
+    return clicked and enabled;
 }
 
 pub const default_scene_path = "untitled.tscn";
@@ -636,6 +724,7 @@ pub fn saveScene(ed: *Editor) void {
     };
 
     ed.scene_path = path;
+    ed.doc.markSaved();
     ed.log("saved {s}", .{path});
 }
 
@@ -821,15 +910,29 @@ fn treeRow(ed: *Editor, id: NodeId, depth: u32) Allocator.Error!void {
         _ = dvui.spacer(@src(), .{ .min_size_content = .{ .w = @floatFromInt(depth * indent_per_level) } });
 
         if (has_children) {
-            if (dvui.button(@src(), if (open) "v" else ">", .{}, .{
-                .id_extra = @intFromEnum(id),
-                .padding = .all(2),
-                .margin = .{ .w = 2 },
-            })) {
+            // A vector icon rather than a text triangle: the embedded font has
+            // no U+25B8, so a character here renders as a .notdef box. An
+            // expander that says nothing is worse than the letter it replaced.
+            if (dvui.buttonIcon(
+                @src(),
+                if (open) "collapse" else "expand",
+                if (open) dvui.entypo.triangle_down else dvui.entypo.triangle_right,
+                .{},
+                .{},
+                .{
+                    .id_extra = @intFromEnum(id),
+                    .padding = .all(2),
+                    .margin = .{ .w = 2 },
+                    .min_size_content = .{ .w = 10, .h = 10 },
+                    .gravity_y = 0.5,
+                },
+            )) {
                 ed.toggle(id);
             }
         } else {
-            _ = dvui.spacer(@src(), .{ .min_size_content = .{ .w = 16 } });
+            // Leaves reserve the same width, so names line up in a column
+            // instead of stepping in and out with the branching.
+            _ = dvui.spacer(@src(), .{ .min_size_content = .{ .w = 22 } });
         }
 
         dvui.label(@src(), "{s}", .{name.text}, .{
@@ -838,9 +941,14 @@ fn treeRow(ed: *Editor, id: NodeId, depth: u32) Allocator.Error!void {
             .gravity_y = 0.5,
         });
 
+        // Dimmed, because the type is context and the name is the thing being
+        // looked for. At equal weight the two compete and the tree reads as a
+        // wall of words. Selection keeps full contrast, or the highlighted row
+        // would be the one hardest to read.
         dvui.label(@src(), "{s}", .{name.type_name}, .{
             .id_extra = @intFromEnum(id),
             .font = captionFont(),
+            .color_text = if (selected) null else theme.muted,
             .gravity_x = 1.0,
             .gravity_y = 0.5,
         });
@@ -2019,6 +2127,8 @@ fn componentSection(
         .margin = .{ .y = 6, .h = 4 },
     });
 
+    const folded = ed.folded.contains(componentKey(info));
+
     {
         var header = dvui.box(@src(), .{ .dir = .horizontal }, .{
             .id_extra = componentKey(info),
@@ -2026,9 +2136,29 @@ fn componentSection(
         });
         defer header.deinit();
 
+        // A body with physics, a sprite and two transforms runs to twenty
+        // fields; without folding, the one being edited is always off screen.
+        if (dvui.buttonIcon(
+            @src(),
+            if (folded) "expand" else "collapse",
+            if (folded) dvui.entypo.triangle_right else dvui.entypo.triangle_down,
+            .{},
+            .{},
+            .{
+                .id_extra = componentKey(info),
+                .padding = .all(2),
+                .margin = .{ .w = 4 },
+                .min_size_content = .{ .w = 10, .h = 10 },
+                .gravity_y = 0.5,
+            },
+        )) {
+            ed.toggleFold(componentKey(info));
+        }
+
         dvui.label(@src(), "{s}", .{info.name}, .{
             .id_extra = componentKey(info),
             .font = dvui.themeGet().font_heading,
+            .gravity_y = 0.5,
         });
         _ = dvui.spacer(@src(), .{ .expand = .horizontal });
 
@@ -2040,6 +2170,8 @@ fn componentSection(
             return;
         }
     }
+
+    if (folded) return;
 
     for (info.fields, 0..) |field, index| {
         try fieldRow(ed, id, e, info, field.name, field.kind, index);
