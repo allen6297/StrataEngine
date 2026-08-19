@@ -44,8 +44,17 @@ pub const text: Color = .{ .r = 0xe4, .g = 0xe6, .b = 0xea };
 /// Secondary text: node types, hints, the status bar. Dim enough to stop
 /// competing with names, light enough to still read.
 pub const muted: Color = .{ .r = 0x8b, .g = 0x8f, .b = 0x9a };
-/// Something that would destroy work.
+/// Something that would destroy work, and the stop control.
 pub const danger: Color = .{ .r = 0xe0, .g = 0x5c, .b = 0x50 };
+/// The play control. Green because it is the one place in the editor that
+/// starts something rather than changing it.
+pub const go: Color = .{ .r = 0x5c, .g = 0xc9, .b = 0x76 };
+
+/// Chrome that floats over the viewport. Darker than a panel and slightly
+/// transparent, so it reads as sitting on top of the scene rather than as a
+/// hole cut in it, and the scene stays partly visible underneath.
+pub const overlay_fill: Color = .{ .r = 0x18, .g = 0x19, .b = 0x1e, .a = 0xe0 };
+pub const overlay_border: Color = .{ .r = 0x44, .g = 0x47, .b = 0x50 };
 
 pub const strata: Theme = .{
     .name = "Strata Dark",

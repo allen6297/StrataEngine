@@ -271,6 +271,15 @@ pub const Editor = struct {
     /// Where Save writes. Null until a scene has been opened or saved once.
     scene_path: ?[]const u8 = null,
 
+    /// Where the floating transport sat last frame, so viewport input can
+    /// leave those pixels alone. One frame stale, which a bar that never moves
+    /// will never notice.
+    transport_rect: dvui.Rect.Physical = .{},
+
+    /// The playtest, while one is running. Kept so it can be stopped — and so
+    /// it gets reaped, which the fire-and-forget version never did.
+    running: ?std.process.Child = null,
+
     root: NodeId = .none,
     selected: NodeId = .none,
     /// Tree rows the user has opened. Absent means collapsed.
@@ -372,6 +381,8 @@ pub const Editor = struct {
         while (it.next()) |img| img.deinit();
         self.images.deinit(self.gpa);
         self.broken.deinit(self.gpa);
+        // A playtest outliving the editor would be a stray window nobody owns.
+        if (self.running != null) stopScene(self);
         self.fonts.deinit();
         self.library.deinit();
         self.log_arena.deinit();
@@ -464,6 +475,10 @@ pub const Editor = struct {
 /// One frame of editor UI. Call between `dvui.Window.begin` and `end`.
 pub fn frame(ed: *Editor) Allocator.Error!void {
     _ = ed.scratch.reset(.retain_capacity);
+
+    // Before anything asks whether a playtest is running, so a game closed by
+    // its own window button flips the transport back within a frame.
+    pollPlaytest(ed);
 
     var outer = dvui.box(@src(), .{ .dir = .vertical }, .{ .expand = .both, .background = true });
     defer outer.deinit();
@@ -575,10 +590,6 @@ fn toolbar(ed: *Editor) Allocator.Error!void {
         saveScene(ed);
     }
 
-    if (dvui.button(@src(), "Play", .{}, .{})) {
-        playScene(ed);
-    }
-
     if (dvui.button(@src(), "Add Node", .{}, .{})) {
         try addNode(ed);
     }
@@ -672,19 +683,59 @@ pub fn playScene(ed: *Editor) void {
     // editor for as long as the game was open. Streams are inherited so the
     // runtime's own diagnostics land in the terminal the editor was started
     // from rather than vanishing.
-    //
-    // The child is never reaped, so each playtest leaves a zombie entry until
-    // the editor exits. Deliberate: this standard library has no non-blocking
-    // wait, and the alternatives are worse — waiting blocks the editor, and
-    // reaping at shutdown would hang it behind a game the user left open. A
-    // handful of dead PIDs per session is the cheapest wrong thing here.
-    _ = std.process.spawn(ed.io, .{
+    const child = std.process.spawn(ed.io, .{
         .argv = &.{ runtime, path },
     }) catch |err| {
         ed.log("play: {s}", .{@errorName(err)});
         return;
     };
+
+    ed.running = child;
     ed.log("playing {s}", .{path});
+}
+
+/// Ends the playtest.
+///
+/// Killing and then waiting, in that order: `wait` alone would block until the
+/// player closed the window, which is the thing the whole spawn-don't-run
+/// arrangement exists to avoid. Waiting after the kill is what reaps the
+/// child, so a session of playtests no longer leaves a trail of dead
+/// processes.
+pub fn stopScene(ed: *Editor) void {
+    var child = ed.running orelse return;
+    ed.running = null;
+
+    child.kill(ed.io);
+    _ = child.wait(ed.io) catch {};
+    ed.log("stopped", .{});
+}
+
+/// Notices a playtest that ended on its own, so the button goes back to Play
+/// without anyone clicking Stop.
+///
+/// Signal zero is the portable "does this process exist" check: it runs the
+/// permission and existence tests and delivers nothing. There is no
+/// non-blocking wait in this standard library, so this is the honest way to
+/// ask once a frame.
+fn pollPlaytest(ed: *Editor) void {
+    const child = ed.running orelse return;
+    const id = child.id orelse {
+        ed.running = null;
+        return;
+    };
+    if (@import("builtin").os.tag == .windows) return;
+
+    std.posix.kill(id, @enumFromInt(0)) catch {
+        // Gone, but still a zombie until someone waits on it.
+        var owned = ed.running.?;
+        ed.running = null;
+        _ = owned.wait(ed.io) catch {};
+    };
+}
+
+/// Whether a playtest is running right now.
+pub fn isPlaying(ed: *const Editor) bool {
+    return ed.running != null;
 }
 
 /// The runtime binary, looked for beside the editor.
@@ -779,6 +830,60 @@ fn addNode(ed: *Editor) Allocator.Error!void {
     if (parent != .none) try ed.expand(parent);
     ed.selected = created;
     if (ed.root == .none) ed.root = created;
+}
+
+// --- floating toolbar ----------------------------------------------------
+
+/// The transport controls, floating over the top of the viewport.
+///
+/// Over the scene rather than in the main toolbar because it is about the
+/// scene, not about the file: it belongs next to what it acts on. Top-centre
+/// is where other editors put it, and matching that is worth more than any
+/// argument for somewhere else.
+///
+/// An overlay rather than a floating window — a window would be draggable,
+/// dismissable and separately focusable, none of which a transport wants, and
+/// it would sit above the panel it belongs to rather than inside it.
+fn floatingToolbar(ed: *Editor) Allocator.Error!void {
+    var bar = dvui.box(@src(), .{ .dir = .horizontal }, .{
+        .gravity_x = 0.5,
+        .margin = .{ .y = 8 },
+        .padding = .all(4),
+        .background = true,
+        .corners = .round(10),
+        .border = .all(1),
+        .color_fill = theme.overlay_fill,
+        .color_border = theme.overlay_border,
+    });
+    defer bar.deinit();
+
+    // The viewport handles mouse input before this widget exists, so it would
+    // otherwise capture every press aimed at the transport. Recording the rect
+    // is what lets it decline.
+    ed.transport_rect = bar.data().borderRectScale().r;
+
+    const playing = isPlaying(ed);
+
+    // One button that swaps rather than two side by side: the states are
+    // mutually exclusive, and a row where half the controls are always dead is
+    // what a toggle exists to avoid.
+    if (dvui.buttonIcon(
+        @src(),
+        if (playing) "stop" else "play",
+        if (playing) dvui.entypo.controller_stop else dvui.entypo.controller_play,
+        .{},
+        .{},
+        .{
+            .min_size_content = .{ .w = 18, .h = 18 },
+            .padding = .all(6),
+            .corners = .all(6),
+            // Green reads as "this starts something" and red as "this ends
+            // it" without being labelled, which is the point of an icon.
+            .color_text = if (playing) theme.danger else theme.go,
+        },
+    )) {
+        if (playing) stopScene(ed) else playScene(ed);
+    }
 }
 
 // --- tree ----------------------------------------------------------------
@@ -1112,11 +1217,19 @@ fn viewportPanel(ed: *Editor) Allocator.Error!void {
     outlineSelection(ed, rect, viewport, scale);
     drawGizmo(ed, rect, viewport, scale);
 
+    // The scene is drawn with raw paths and takes part in no layout, so these
+    // widgets sit in the panel's own box and simply draw on top of it. An
+    // overlay would be the tidier shape, but it sizes itself from its children
+    // rather than from the panel, and a transport that drifts off-centre as
+    // the stats text changes width is worse than a spacer.
+    try floatingToolbar(ed);
+    _ = dvui.spacer(@src(), .{ .expand = .vertical });
+
     dvui.label(@src(), "{d} drawn, {d} culled   zoom {d:.2}", .{
         ed.draw_list.quads.items.len,
         ed.draw_list.culled,
         ed.camera.zoom,
-    }, .{ .font = captionFont(), .color_text = .{ .r = 0x99, .g = 0x99, .b = 0xa0 } });
+    }, .{ .font = captionFont(), .color_text = theme.muted });
 }
 
 /// Sizes for `DrawList.buildWith`. A sprite with no explicit size draws at the
@@ -1199,6 +1312,8 @@ fn handleViewport3DInput(
             .mouse => |m| m,
             else => continue,
         };
+        if (ed.transport_rect.contains(me.p) and !dvui.captured(wd.id)) continue;
+
         const local: Vec2 = .{
             .x = (me.p.x - rect.x) / dvui.windowNaturalScale(),
             .y = (me.p.y - rect.y) / dvui.windowNaturalScale(),
@@ -1544,10 +1659,13 @@ fn viewport3D(
     outlineSelection3D(ed, camera, rect, viewport, scale);
     drawGizmo3D(ed, camera, rect, viewport, scale);
 
+    try floatingToolbar(ed);
+    _ = dvui.spacer(@src(), .{ .expand = .vertical });
+
     dvui.label(@src(), "{d} drawn, {d} culled   3D", .{
         ed.draw_list_3d.draws.items.len,
         ed.draw_list_3d.culled,
-    }, .{ .font = captionFont(), .color_text = .{ .r = 0x99, .g = 0x99, .b = 0xa0 } });
+    }, .{ .font = captionFont(), .color_text = theme.muted });
 }
 
 /// View-space z is negative in front of the camera, so the farthest triangle
@@ -1822,6 +1940,10 @@ fn handleViewportInput(
             .mouse => |m| m,
             else => continue,
         };
+        // Anything over the floating transport belongs to it, not to the
+        // scene: a click on Play must not also deselect or start a pan.
+        if (ed.transport_rect.contains(me.p) and !dvui.captured(wd.id)) continue;
+
         const local: Vec2 = .{
             .x = (me.p.x - rect.x) / scale,
             .y = (me.p.y - rect.y) / scale,
