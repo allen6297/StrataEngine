@@ -99,30 +99,15 @@ pub fn run(gpa: Allocator, options: Options) !void {
         editor.scanAssets("art", &rng);
     }
 
-    // The loaded scene owns the strings its nodes borrow, so it has to outlive
-    // the session. Edits move their own strings into the document's arena.
-    var opened: ?strata.scene.Scene = null;
-    defer if (opened) |*scene| scene.deinit(gpa);
-
+    // The same path the Files panel uses, so there is one implementation of
+    // "open a scene" rather than one for startup and one for later. A failure
+    // here is fatal, though: a bad --open is a mistake worth stopping for,
+    // where the same failure mid-session is just a message.
     if (options.open) |path| {
-        var diag: strata.scene.format.Diagnostic = .{};
-        opened = strata.scene.loader.loadFile(
-            gpa,
-            options.io,
-            &world,
-            &tree,
-            doc.reg,
-            .cwd(),
-            path,
-            &diag,
-        ) catch |err| {
-            std.log.err("{s}:{d}:{d}: {s}", .{ path, diag.line, diag.column, diag.message() });
+        ui.openScene(&editor, path) catch |err| {
+            std.log.err("cannot open {s}: {s}", .{ path, @errorName(err) });
             return err;
         };
-        editor.root = try doc.adopt(opened.?.root);
-        editor.scene_path = path;
-        try expandAll(&editor, editor.root);
-        editor.log("opened {s}", .{path});
     } else {
         // A scene has to start somewhere, and an editor with no root has
         // nothing to hang Add Node off.
@@ -173,9 +158,17 @@ pub fn run(gpa: Allocator, options: Options) !void {
         if (options.scripted_drag) |rows| {
             try scriptDrag(&win, &editor, rows[0], rows[1], frames);
         }
-        // Late enough to land after a scripted drag has completed.
+        // Deliberately late. A panel holding a scroll area sizes its content
+        // over the first frame or two, so a point measured from a settled
+        // screenshot lands on a different row if it is clicked at frame two.
+        // Later still when a row drag is also scripted, so the two do not
+        // fight over the same frames — scripting two interactions is what
+        // makes a guard like "refuse to switch with unsaved edits" testable.
         if (options.scripted_drag_px) |p| {
-            try replayDrag(&win, .{ .x = p[0], .y = p[1] }, .{ .x = p[2], .y = p[3] }, frames);
+            const offset: u32 = if (options.scripted_drag != null) 24 else 12;
+            if (frames >= offset) {
+                try replayDrag(&win, .{ .x = p[0], .y = p[1] }, .{ .x = p[2], .y = p[3] }, frames - offset);
+            }
         }
         // Before the scripted save, so the saved file shows the undone state.
         if (options.scripted_undo and frames == 7) {
@@ -265,16 +258,6 @@ fn replayDrag(win: *dvui.Window, start: dvui.Point.Physical, end: dvui.Point.Phy
             _ = try win.addEventMouseButton(.left, .release);
         },
         else => {},
-    }
-}
-
-fn expandAll(editor: *Editor, id: document.NodeId) Allocator.Error!void {
-    try editor.expand(id);
-    const e = editor.doc.entityOf(id) orelse return;
-    var child = (editor.world.get(strata.scene.Node, e) orelse return).first_child;
-    while (child != .none) {
-        try expandAll(editor, editor.doc.idOf(child));
-        child = (editor.world.get(strata.scene.Node, child) orelse return).next_sibling;
     }
 }
 

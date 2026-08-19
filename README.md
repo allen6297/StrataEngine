@@ -475,9 +475,21 @@ them belong to the project.
 
 Clicking a script opens it in Script mode without going through a node, so
 a script can be read without first hunting for something that uses it.
-Clicking a scene says it cannot open one yet rather than doing nothing —
-switching scenes means tearing down and rebuilding the world, hierarchy
-and document together, and none of the three has a reset path today.
+Clicking a scene opens it.
+
+Opening a scene rebuilds everything derived from the old one, in the order
+that keeps references valid: the document forgets its nodes, the hierarchy
+and world are replaced empty, and only then is the old scene's arena
+released — it owns the strings the destroyed entities were borrowing.
+Every piece of editor state naming a node goes too, because a `NodeId`
+outliving its scene resolves to nothing at best and to an unrelated node
+at worst. Startup takes the same path, so there is one implementation of
+"open a scene" rather than one for the first and one for the rest.
+
+A scene with unsaved edits refuses to be replaced. There is no
+confirmation dialog yet, and losing work to a single click is the worst
+thing an editor can do — so the refusal names both scenes and says to save
+first.
 
 Adding the panel does not change a layout that was already saved, since
 `editor-layout.zon` wins over the default. It can be added from the Panels
@@ -636,6 +648,71 @@ both keep them apart.
 The editor draws labels through the same atlas the runtime uses, rather
 than through dvui's own fonts, so what the editor shows is what the game
 will draw.
+
+## | UI nodes
+
+A `Control` is a rectangle positioned against its parent's rectangle. It
+carries **no `Transform2D`** — a UI element *is* a rectangle, and routing
+that through a transform would mean decomposing every layout answer back
+out of a matrix, while leaving "what does rotating a panel mean" as a
+question someone eventually asks. It also means UI never has to agree with
+the camera about anything.
+
+Position comes from anchors and offsets. An anchor is a fraction of the
+parent's rectangle; an offset is pixels from wherever that fraction landed:
+
+    anchor_min (0,0)  anchor_max (0,0)   fixed box in the top-left corner
+    anchor_min (0,0)  anchor_max (1,1)   fills the parent; offsets are insets
+    anchor_min (1,0)  anchor_max (1,0)   fixed box pinned to the top-right
+    anchor_min (0,1)  anchor_max (1,1)   full-width strip along the bottom
+
+One rule covers pinning, stretching and margins with no mode flag, which is
+what makes it worth more than "a position plus a corner to measure it
+from". It is also why `offset_max` is measured from `anchor_max` rather
+than being a size: a size cannot express "16px in from the right edge". A
+window resize moves an anchored control with nothing running per frame.
+
+`Control` draws nothing on its own. `Panel` fills its rectangle,
+`TextureRect` puts a picture in it, and `Label` — the same component the
+world-space one uses — lays text out inside it. One node can carry all
+three; they stack in that order. A label on a control ignores its `anchor`
+field, because a control already says where its rectangle is and two
+answers to that would only ever disagree.
+
+`Panel` rather than reusing `ColorRect`: that is a world-space quad centred
+on its node, which takes its size from itself and scrolls with the camera —
+the opposite of both things a UI rectangle does.
+
+**Layout is its own pass, not part of `app.step`.** It needs the viewport
+size, and `step` is deliberately free of anything screen-shaped so it can
+be driven headlessly. Callers run it just before building the draw list,
+which is the only thing downstream of it.
+
+**It walks the tree, not the depth buckets.** Transform propagation goes
+level by level because order within a level is irrelevant to it. For UI it
+is not: a panel has to be painted before the children sitting on it, and
+siblings paint in the order the scene lists them. So the pass is a
+pre-order walk and records that order as it goes — which is also the order
+the draw list emits, and therefore the order picking searches backwards.
+Recovering it afterwards from the component pools is not possible; a sparse
+set's dense array is in insertion-and-swap order, not sibling order.
+
+A control whose immediate parent has no `Control` anchors to the screen.
+That is the same rule transforms use for a node parented under a different
+transform type, and it means a plain `Node` in the middle of a UI subtree
+detaches what is below it rather than passing the rectangle through.
+
+Sizes never go negative. An over-inset control collapses where it is rather
+than turning inside out and reappearing across its parent, and a collapsed
+one emits no quad — an invisible rectangle that still answers a click is
+worse than nothing there at all.
+
+**No interaction yet.** Hover, focus and a `Button` node are their own
+problem and none of it is needed to answer whether the layout is right.
+Selecting a UI node in the editor works and outlines its rectangle;
+dragging one does not, because there is no transform to write to.
+Containers that size their children — `VBox` and friends — are the other
+obvious next piece, and they slot in as a second stage of the same pass.
 
 ## | Animation
 

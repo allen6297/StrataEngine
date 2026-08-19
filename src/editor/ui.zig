@@ -297,6 +297,11 @@ pub const Editor = struct {
     /// Where Save writes. Null until a scene has been opened or saved once.
     scene_path: ?[]const u8 = null,
 
+    /// The scene currently open. Owns the strings its nodes borrow, so it has
+    /// to outlive every entity in it — which is why switching scenes destroys
+    /// the world before this is released, never after.
+    scene: ?strata.scene.Scene = null,
+
     /// The project's files, for the Files panel.
     files: FileTree,
     /// A script chosen in the Files panel, which the script view prefers over
@@ -339,6 +344,10 @@ pub const Editor = struct {
     camera: render.Camera2D = .{},
     draw_list: render.DrawList = .empty,
     draw_list_3d: render3d.DrawList3D = .empty,
+    /// Control rectangles and their paint order, resolved against the viewport
+    /// panel rather than the game window — which is what makes the editor a
+    /// preview of the UI rather than a second layout of it.
+    ui_layout: strata.ui.Layout = .empty,
     /// Where the 3D viewport is looking. Editor state, like `camera`.
     orbit: Orbit = .{},
     /// Triangles projected this frame, reused so a rebuild does not allocate.
@@ -422,6 +431,7 @@ pub const Editor = struct {
         self.messages.deinit(self.gpa);
         self.draw_list.deinit(self.gpa);
         self.draw_list_3d.deinit(self.gpa);
+        self.ui_layout.deinit(self.gpa);
         self.facets.deinit(self.gpa);
         var it = self.images.valueIterator();
         while (it.next()) |img| img.deinit();
@@ -429,6 +439,7 @@ pub const Editor = struct {
         self.broken.deinit(self.gpa);
         // A playtest outliving the editor would be a stray window nobody owns.
         if (self.running != null) stopScene(self);
+        if (self.scene) |*scene| scene.deinit(self.gpa);
         var scripts = self.scripts.iterator();
         while (scripts.next()) |entry| {
             self.gpa.free(entry.key_ptr.*);
@@ -874,7 +885,15 @@ fn openFile(ed: *Editor, path: []const u8, kind: []const u8) Allocator.Error!voi
         ed.mode = .script;
         return;
     }
-    ed.log("open {s}: switching scenes is not wired up yet", .{path});
+    openScene(ed, path) catch |err| switch (err) {
+        error.UnsavedChanges => ed.log(
+            "{s} has unsaved changes \u{2014} save first, then open {s}",
+            .{ ed.scene_path orelse "this scene", path },
+        ),
+        // A load failure has already logged where and why.
+        error.InvalidScene => {},
+        else => ed.log("open {s}: {s}", .{ path, @errorName(err) }),
+    };
 }
 
 // --- mode sidebar --------------------------------------------------------
@@ -1001,6 +1020,89 @@ pub const default_scene_path = "untitled.tscn";
 
 /// Writes the scene back to where it came from. Reports into the output panel
 /// rather than stderr, since the editor is the thing being used.
+pub const OpenError = error{
+    /// The open scene has edits the file does not have. Refusing beats
+    /// discarding them: there is no confirmation dialog yet, and losing work
+    /// to a single click is the worst thing an editor can do.
+    UnsavedChanges,
+} || Allocator.Error || strata.scene.loader.FileError;
+
+/// Replaces whatever is open with the scene at `path`.
+///
+/// Everything derived from the old scene goes first, in the order that keeps
+/// references valid: the document forgets its nodes, the hierarchy and world
+/// are rebuilt empty, and only then is the old scene's arena released — it
+/// owns the strings the destroyed entities were borrowing.
+pub fn openScene(ed: *Editor, path: []const u8) OpenError!void {
+    if (ed.doc.isDirty()) return error.UnsavedChanges;
+
+    // The document's registry and scene sources are configuration, not scene
+    // state, so they survive the rebuild.
+    const reg = ed.doc.reg;
+    const sources = ed.doc.sources;
+    ed.doc.deinit();
+    ed.doc.* = .init(ed.gpa, ed.world, ed.tree, reg);
+    ed.doc.sources = sources;
+
+    ed.tree.deinit(ed.gpa);
+    ed.tree.* = .empty;
+    ed.world.deinit();
+    ed.world.* = .init(ed.gpa);
+
+    if (ed.scene) |*scene| {
+        scene.deinit(ed.gpa);
+        ed.scene = null;
+    }
+
+    // Every piece of editor state that named a node in the old scene. A
+    // NodeId that outlives its scene resolves to nothing at best and to an
+    // unrelated node at worst.
+    ed.expanded.clearRetainingCapacity();
+    ed.rows.clearRetainingCapacity();
+    ed.root = .none;
+    ed.selected = .none;
+    ed.dragging = .none;
+    ed.drop = null;
+    ed.drop_at = null;
+    ed.moving = null;
+    ed.open_script = null;
+    ed.mode_seeded = false;
+
+    var diag: strata.scene.format.Diagnostic = .{};
+    ed.scene = strata.scene.loader.loadFile(
+        ed.gpa,
+        ed.io,
+        ed.world,
+        ed.tree,
+        reg,
+        .cwd(),
+        path,
+        &diag,
+    ) catch |err| {
+        ed.log("{s}:{d}:{d}: {s}", .{ path, diag.line, diag.column, diag.message() });
+        return err;
+    };
+
+    ed.root = try ed.doc.adopt(ed.scene.?.root);
+    // Copied, because a path from the Files panel lives in a scan arena that
+    // the next Refresh throws away.
+    ed.scene_path = try ed.keep(path);
+    try expandFrom(ed, ed.root);
+    ed.doc.markSaved();
+    ed.log("opened {s}", .{path});
+}
+
+/// Opens every row under `id`, so a freshly loaded scene arrives readable.
+pub fn expandFrom(ed: *Editor, id: NodeId) Allocator.Error!void {
+    try ed.expand(id);
+    const e = ed.doc.entityOf(id) orelse return;
+    var child = (ed.world.get(Node, e) orelse return).first_child;
+    while (child != .none) {
+        try expandFrom(ed, ed.doc.idOf(child));
+        child = (ed.world.get(Node, child) orelse return).next_sibling;
+    }
+}
+
 /// Saves and launches the runtime on the current scene.
 ///
 /// A separate process rather than simulating in the editor. The editor
@@ -1542,10 +1644,15 @@ fn viewportPanel(ed: *Editor) Allocator.Error!void {
 
     drawGrid(ed, rect, viewport, scale);
 
-    try ed.draw_list.buildAll(ed.gpa, ed.world, ed.camera, viewport, .{
-        .ctx = ed,
-        .lookup = textureSize,
-    }, ed.fonts.provider());
+    const sizes: render.TextureSizes = .{ .ctx = ed, .lookup = textureSize };
+    try ed.draw_list.buildAll(ed.gpa, ed.world, ed.camera, viewport, sizes, ed.fonts.provider());
+
+    // The UI layer, laid out against the viewport panel and drawn over the
+    // scene. It takes no camera, so panning and zooming leave it alone —
+    // which is what a HUD does in the running game too.
+    try ed.ui_layout.build(ed.gpa, ed.tree, ed.world, viewport);
+    try ed.draw_list.buildUI(ed.gpa, ed.world, &ed.ui_layout, viewport, sizes, ed.fonts.provider());
+
     for (ed.draw_list.quads.items) |quad| {
         const color: dvui.Color = .{
             .r = channel(quad.color.r),
@@ -2312,6 +2419,19 @@ fn drawGrid(ed: *Editor, rect: dvui.Rect.Physical, viewport: Vec2, scale: f32) v
 
 fn outlineSelection(ed: *Editor, rect: dvui.Rect.Physical, viewport: Vec2, scale: f32) void {
     const e = ed.doc.entityOf(ed.selected) orelse return;
+    const highlight: dvui.Color = .{ .r = 0xff, .g = 0xb0, .b = 0x30 };
+
+    // A control has no transform to project: its rectangle is already in
+    // screen space. Outlined even when it draws nothing, because an empty
+    // Control is exactly the one you cannot otherwise see you have selected.
+    if (ed.world.get(strata.ui.Control, e)) |control| {
+        const corners = control.rect.corners();
+        for (0..4) |i| {
+            fillLine(corners[i], corners[(i + 1) % 4], 2, rect, scale, highlight);
+        }
+        return;
+    }
+
     const transform = ed.world.get(strata.scene.Transform2D, e) orelse return;
     const shape = ed.world.get(render.ColorRect, e) orelse return;
 
@@ -2328,7 +2448,6 @@ fn outlineSelection(ed: *Editor, rect: dvui.Rect.Physical, viewport: Vec2, scale
         corners[i] = ed.camera.worldToScreen(transform.world.xform(corner), viewport);
     }
 
-    const highlight: dvui.Color = .{ .r = 0xff, .g = 0xb0, .b = 0x30 };
     for (0..4) |i| {
         fillLine(corners[i], corners[(i + 1) % 4], 2, rect, scale, highlight);
     }

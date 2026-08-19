@@ -43,10 +43,8 @@ pub const layout_file = "editor-layout.zon";
 /// Built from a snapshot rather than with `splitLeaf`, because splitting
 /// always halves and the viewport deserves most of the window.
 pub fn buildDefault(gpa: Allocator) !DockLayout {
-    // Files shares the left column with the scene tree, as a tab rather than
-    // its own split: the two answer different questions about the same
-    // project and are rarely wanted at once.
-    const scene_leaf: Snapshot.Tree = .{ .leaf = .{ .tabs = &.{ panel_scene, panel_files } } };
+    const scene_leaf: Snapshot.Tree = .{ .leaf = .{ .tabs = &.{panel_scene} } };
+    const files_leaf: Snapshot.Tree = .{ .leaf = .{ .tabs = &.{panel_files} } };
     const viewport_leaf: Snapshot.Tree = .{ .leaf = .{ .tabs = &.{panel_viewport} } };
     const output_leaf: Snapshot.Tree = .{ .leaf = .{ .tabs = &.{panel_output} } };
     const inspector_leaf: Snapshot.Tree = .{ .leaf = .{ .tabs = &.{panel_inspector} } };
@@ -63,10 +61,19 @@ pub fn buildDefault(gpa: Allocator) !DockLayout {
         .first = &centre,
         .second = &inspector_leaf,
     } };
+    // Scene above Files down the left, rather than sharing one tab group.
+    // They answer different questions and you routinely want both: picking a
+    // file to open while looking at the tree you are about to replace.
+    const left: Snapshot.Tree = .{ .split = .{
+        .dir = .vertical,
+        .ratio = 0.5,
+        .first = &scene_leaf,
+        .second = &files_leaf,
+    } };
     const root: Snapshot.Tree = .{ .split = .{
         .dir = .horizontal,
         .ratio = 0.2,
-        .first = &scene_leaf,
+        .first = &left,
         .second = &centre_and_right,
     } };
 
