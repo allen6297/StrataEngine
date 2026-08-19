@@ -275,6 +275,11 @@ fn loadPendingTextures(
             loadTexture(gpa, io, renderer, library, mounted, sprite.texture);
         }
     }
+    if (world.pool(strata.tilemap.TileMap)) |pool| {
+        for (pool.values()) |map| {
+            loadTexture(gpa, io, renderer, library, mounted, map.texture);
+        }
+    }
     if (world.pool(strata.ui.TextureRect)) |pool| {
         for (pool.values()) |picture| {
             loadTexture(gpa, io, renderer, library, mounted, picture.texture);

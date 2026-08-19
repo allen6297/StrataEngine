@@ -22,6 +22,7 @@ const c = box2d.c;
 const ecs = @import("ecs.zig");
 const math = @import("math.zig");
 const scene = @import("scene.zig");
+const tilemap = @import("tilemap.zig");
 
 const Entity = ecs.Entity;
 const World = ecs.World;
@@ -219,7 +220,16 @@ pub const Server2D = struct {
             // nested under a moved parent has to start where it appears on
             // screen, and the solver has no notion of a parent.
             var def = c.b2DefaultBodyDef();
-            def.type = body.body_type.toBox2D();
+            // A tile map's shapes are baked in map space and there are often
+            // hundreds of them, so a dynamic one is never what anybody meant —
+            // and `dynamic` is what the component defaults to, which made the
+            // obvious scene drop the whole level through the world. Kinematic
+            // is left alone: a moving platform built from tiles is coherent.
+            const authored = if (body.body_type == .dynamic and world.has(tilemap.TileMap, e))
+                BodyType.static
+            else
+                body.body_type;
+            def.type = authored.toBox2D();
             def.position = self.toMetres(transform.world.origin);
             def.rotation = c.b2MakeRot(transform.world.rotation());
             def.gravityScale = body.gravity_scale;
@@ -242,6 +252,7 @@ pub const Server2D = struct {
     /// lets each shape carry its own offset in its transform.
     fn attachShapes(self: *Server2D, world: *World, e: Entity, id: c.b2BodyId) void {
         if (world.get(CollisionShape2D, e)) |shape| self.attachShape(shape, .{}, id);
+        self.attachTiles(world, e, id);
 
         const node = world.get(scene.Node, e) orelse return;
         var child = node.first_child;
@@ -253,6 +264,42 @@ pub const Server2D = struct {
             // shape's own position is relative to it.
             const offset = if (world.get(Transform2D, child)) |t| t.position else Vec2{};
             self.attachShape(shape, offset, id);
+        }
+    }
+
+    /// Attaches a box per run of solid tiles.
+    ///
+    /// A run rather than a tile: a floor a hundred tiles wide becomes one
+    /// shape instead of a hundred, and the solver's broad phase never sees the
+    /// difference except in how much less work it does. Box2D takes many
+    /// shapes on one body, so a whole level is still one body.
+    ///
+    /// Silent when the grid will not decode. A malformed map is reported where
+    /// it is drawn; failing here as well would say the same thing twice, and
+    /// there is nothing useful to do about it in the middle of a sync.
+    fn attachTiles(self: *Server2D, world: *World, e: Entity, id: c.b2BodyId) void {
+        const gpa = self.gpa orelse return;
+        const map = world.get(tilemap.TileMap, e) orelse return;
+        tilemap.decode(gpa, map) catch return;
+
+        var runs: std.ArrayList(tilemap.Run) = .empty;
+        defer runs.deinit(gpa);
+        tilemap.solidRuns(gpa, map.*, &runs) catch return;
+
+        for (runs.items) |run| {
+            const width = @as(f32, @floatFromInt(run.length)) * map.tile_size.x;
+            const centre: Vec2 = .init(
+                (@as(f32, @floatFromInt(run.x)) + @as(f32, @floatFromInt(run.length)) * 0.5) * map.tile_size.x,
+                (@as(f32, @floatFromInt(run.y)) + 0.5) * map.tile_size.y,
+            );
+
+            var def = c.b2DefaultShapeDef();
+            def.enableContactEvents = true;
+            def.enableSensorEvents = true;
+
+            const half = self.toMetres(.init(width * 0.5, map.tile_size.y * 0.5));
+            const box = c.b2MakeOffsetBox(half.x, half.y, self.toMetres(centre), c.b2MakeRot(0));
+            _ = c.b2CreatePolygonShape(id, &def, &box);
         }
     }
 

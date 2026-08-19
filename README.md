@@ -858,6 +858,42 @@ type-checked and allocation-free. A finished tween clamps to exactly its
 destination: a fade that stops at 0.98 alpha leaves something faintly
 visible.
 
+## | Tile maps
+
+A level is hundreds or thousands of tiles. As nodes that would be thousands
+of entities, thousands of physics bodies, and a scene file nobody can open
+— so a tile map is one node holding a grid, and the grid is a property.
+
+The scene format is line-based, so the grid travels as one string,
+run-length encoded because a level is mostly runs: empty sky, a floor, a
+wall. `12x0` is twelve empties and a bare `3` is one solid. The demo level
+is forty by fourteen — 560 tiles — in seventy characters, and the whole
+level including its character and camera is six nodes. A base64 blob would
+be smaller still and nobody could read or diff it.
+
+Tile zero means empty, so the sheet is addressed from one. That costs the
+first cell of every tileset and saves every scene file from carrying a
+sentinel.
+
+Rendering works out the visible window in tile coordinates before touching
+any cells, so a map a thousand tiles wide costs the same as one that just
+fills the screen. Culling per quad instead would make the map's size the
+frame cost, which is the thing a tile map exists to avoid — the demo
+reports 118 drawn of 560.
+
+Collision is one box per horizontal run of solid tiles, not one per tile. A
+floor a hundred tiles wide is one shape, and Box2D takes many shapes on one
+body, so a whole level is still one body. Merging vertically as well would
+halve the count again on open ground and needs a second pass; worth
+revisiting when a profile asks for it.
+
+A tile map's body is forced static when it would otherwise be dynamic. The
+shapes are baked in map space and there are usually hundreds of them, so a
+dynamic one is never what anyone meant — and dynamic is what the component
+defaults to, which made the first version of the demo drop the entire level
+through the world. Kinematic is left alone: a moving platform built from
+tiles is coherent.
+
 ## | Assets
 
 Scanning the project directory mints an ID for anything with a recognised

@@ -25,6 +25,7 @@ const ecs = @import("ecs.zig");
 const math = @import("math.zig");
 const scene = @import("scene.zig");
 const text = @import("text.zig");
+const tilemap = @import("tilemap.zig");
 const ui = @import("ui.zig");
 
 const Entity = ecs.Entity;
@@ -249,6 +250,14 @@ pub fn activeCamera(world: *const World) ?Camera2D {
 
 /// Answers "how big is this texture", so a sprite that did not specify a size
 /// can use the image's own. Supplied by whoever owns the loaded textures.
+fn tileFloor(value: f32, size: f32) i32 {
+    return @intFromFloat(@floor(value / size));
+}
+
+fn tileCeil(value: f32, size: f32) i32 {
+    return @intFromFloat(@ceil(value / size));
+}
+
 /// The screen point an anchor refers to.
 fn anchorOrigin(anchor: Anchor, viewport: Vec2) Vec2 {
     return switch (anchor) {
@@ -452,6 +461,12 @@ pub const DrawList = struct {
             }
         }
 
+        if (world.pool(tilemap.TileMap)) |pool| {
+            for (pool.entities(), 0..) |e, i| {
+                try self.emitTiles(gpa, world, e, &pool.values()[i], camera, viewport, screen);
+            }
+        }
+
         // Last, so text draws over the scene rather than under it. Anything
         // that needs to be behind text is not text.
         if (world.pool(Label)) |pool| {
@@ -462,6 +477,75 @@ pub const DrawList = struct {
                 // to project, that copy piles up at the anchor origin.
                 if (world.has(ui.Control, e)) continue;
                 try self.emitLabel(gpa, world, e, camera, viewport, screen, label, fonts);
+            }
+        }
+    }
+
+    /// Emits a quad per visible tile.
+    ///
+    /// The visible window is worked out in tile coordinates first, so a map a
+    /// thousand tiles wide costs the same as one that just fills the screen.
+    /// Testing every cell and culling per quad would make the map's size the
+    /// frame cost, which is the thing a tile map exists to avoid.
+    fn emitTiles(
+        self: *DrawList,
+        gpa: Allocator,
+        world: *const World,
+        e: Entity,
+        map: *tilemap.TileMap,
+        camera: Camera2D,
+        viewport: Vec2,
+        screen: Bounds,
+    ) Allocator.Error!void {
+        if (map.texture == .none or map.width == 0 or map.height == 0) return;
+        if (map.tile_size.x <= 0 or map.tile_size.y <= 0) return;
+
+        // Cheap when nothing changed, which is every frame after the first.
+        tilemap.decode(gpa, map) catch return;
+
+        const transform = world.get(Transform2D, e) orelse return;
+        const origin = transform.world.origin;
+
+        // The screen's corners in map space. Only the axis-aligned case is
+        // handled exactly; a rotated map falls back to a bounding range, which
+        // is conservative and therefore correct.
+        const top_left = camera.screenToWorld(.{}, viewport).sub(origin);
+        const bottom_right = camera.screenToWorld(viewport, viewport).sub(origin);
+
+        const first_x = tileFloor(@min(top_left.x, bottom_right.x), map.tile_size.x);
+        const last_x = tileCeil(@max(top_left.x, bottom_right.x), map.tile_size.x);
+        const first_y = tileFloor(@min(top_left.y, bottom_right.y), map.tile_size.y);
+        const last_y = tileCeil(@max(top_left.y, bottom_right.y), map.tile_size.y);
+
+        var y = @max(first_y, 0);
+        while (y <= last_y and y < map.height) : (y += 1) {
+            var x = @max(first_x, 0);
+            while (x <= last_x and x < map.width) : (x += 1) {
+                const tile = map.at(x, y);
+                if (tile == tilemap.empty_tile) continue;
+
+                const cell = map.cellRect(x, y);
+                const min = camera.worldToScreen(origin.add(cell.min), viewport);
+                const max = camera.worldToScreen(origin.add(cell.max), viewport);
+
+                const quad: Quad = .{
+                    .corners = .{
+                        min,
+                        .init(max.x, min.y),
+                        max,
+                        .init(min.x, max.y),
+                    },
+                    .entity = e,
+                    .color = map.color,
+                    .texture = map.texture,
+                    .uv = map.uv(tile),
+                };
+
+                if (quad.bounds().overlaps(screen)) {
+                    try self.quads.append(gpa, quad);
+                } else {
+                    self.culled += 1;
+                }
             }
         }
     }

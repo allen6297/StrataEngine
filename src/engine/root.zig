@@ -15,6 +15,7 @@ pub const audio = @import("audio.zig");
 pub const render3d = @import("render3d.zig");
 pub const text = @import("text.zig");
 pub const animation = @import("animation.zig");
+pub const tilemap = @import("tilemap.zig");
 pub const render = @import("render.zig");
 pub const ui = @import("ui.zig");
 pub const scripting = @import("scripting.zig");

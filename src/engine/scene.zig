@@ -56,6 +56,7 @@ pub const builtin_registry: Registry = .init(
         @import("render.zig").Label,
         @import("render.zig").AnimatedSprite2D,
         @import("animation.zig").Tween2D,
+        @import("tilemap.zig").TileMap,
         @import("ui.zig").Control,
         @import("ui.zig").Panel,
         @import("ui.zig").TextureRect,
@@ -75,6 +76,9 @@ pub const builtin_registry: Registry = .init(
         .{ .name = "Camera3D", .components = &.{ "transform3d", "camera3d" } },
         .{ .name = "Label", .components = &.{ "transform2d", "label" } },
         .{ .name = "AnimatedSprite2D", .components = &.{ "transform2d", "animatedsprite2d" } },
+        // A static body by default: a tile map that collides is the common
+        // case, and one that does not simply lists no solid tiles.
+        .{ .name = "TileMap", .components = &.{ "transform2d", "tilemap", "rigidbody2d" } },
         // Body and shape together, because a body with no extent does nothing
         // and splitting them would make the common case two steps. A compound
         // body adds further shapes as child nodes.
