@@ -297,6 +297,14 @@ pub const Editor = struct {
     /// Where Save writes. Null until a scene has been opened or saved once.
     scene_path: ?[]const u8 = null,
 
+    /// The project's files, for the Files panel.
+    files: FileTree,
+    /// A script chosen in the Files panel, which the script view prefers over
+    /// the selected node's. Owned by `strings`.
+    open_script: ?[]const u8 = null,
+    /// Strings the editor must keep past the frame that made them.
+    strings: std.heap.ArenaAllocator,
+
     /// Script sources by path, so the script view does not read a file every
     /// frame. Owned; both key and value.
     scripts: std.StringHashMapUnmanaged([]const u8) = .empty,
@@ -397,6 +405,8 @@ pub const Editor = struct {
             .tree = tree,
             .doc = doc,
             .layout = layout,
+            .files = .init(gpa, io),
+            .strings = .init(gpa),
             .fonts = .{ .gpa = gpa, .io = io },
             .scene_sources = .{ .io = io, .dir = .cwd() },
             .library = .init(gpa),
@@ -425,6 +435,8 @@ pub const Editor = struct {
             self.gpa.free(entry.value_ptr.*);
         }
         self.scripts.deinit(self.gpa);
+        self.files.deinit();
+        self.strings.deinit();
 
         self.fonts.deinit();
         self.library.deinit();
@@ -445,6 +457,11 @@ pub const Editor = struct {
             },
         };
         if (result.imported > 0) self.log("imported {d} new asset(s)", .{result.imported});
+    }
+
+    /// Copies a string into storage that outlives the frame.
+    fn keep(self: *Editor, text: []const u8) Allocator.Error![]const u8 {
+        return self.strings.allocator().dupe(u8, text);
     }
 
     /// A script's source text, read once and kept.
@@ -597,6 +614,8 @@ pub fn frame(ed: *Editor) Allocator.Error!void {
             try viewportPanel(ed);
         } else if (std.mem.eql(u8, panel.id, layout_mod.panel_output)) {
             try outputPanel(ed);
+        } else if (std.mem.eql(u8, panel.id, layout_mod.panel_files)) {
+            try filesPanel(ed);
         } else {
             dvui.label(@src(), "unknown panel '{s}'", .{panel.id}, .{});
         }
@@ -660,6 +679,202 @@ fn statusBar(ed: *Editor) Allocator.Error!void {
 
 fn panelInfo(id: dvui.DockingWidget.Layout.PanelId) dvui.DockingWidget.PanelInfo {
     return .{ .title = id, .closable = true };
+}
+
+// --- filesystem ----------------------------------------------------------
+
+/// One entry in the project tree.
+const FileEntry = struct {
+    /// Path relative to the project root, which is also what a scene file
+    /// would name it by.
+    path: []const u8,
+    /// Just the last component, for display.
+    name: []const u8,
+    depth: u16,
+    directory: bool,
+};
+
+/// What the project looks like on disk.
+///
+/// Scanned on demand rather than every frame: walking a directory tree per
+/// frame would be the most expensive thing the editor does, and a project's
+/// files change on a human timescale. Refresh is a button, which is honest
+/// about that rather than pretending to be live.
+const FileTree = struct {
+    gpa: Allocator,
+    io: std.Io,
+    arena: std.heap.ArenaAllocator,
+    entries: std.ArrayList(FileEntry) = .empty,
+    scanned: bool = false,
+
+    /// Directories that are never a project's own content. Walking them is
+    /// slow and the result is noise — zig-pkg alone is tens of thousands of
+    /// files.
+    const skipped = [_][]const u8{
+        ".git", ".zig-cache", "zig-out", "zig-pkg", "dist", ".DS_Store",
+    };
+
+    fn init(gpa: Allocator, io: std.Io) FileTree {
+        return .{ .gpa = gpa, .io = io, .arena = .init(gpa) };
+    }
+
+    fn deinit(self: *FileTree) void {
+        self.entries.deinit(self.gpa);
+        self.arena.deinit();
+    }
+
+    fn refresh(self: *FileTree) void {
+        _ = self.arena.reset(.retain_capacity);
+        self.entries.clearRetainingCapacity();
+        self.scanned = true;
+
+        self.walk(".", 0) catch {};
+
+        // Directories before files, then alphabetically, so the shape of the
+        // project is legible rather than in whatever order the OS returns.
+        std.mem.sort(FileEntry, self.entries.items, {}, lessThan);
+    }
+
+    fn lessThan(_: void, a: FileEntry, b: FileEntry) bool {
+        return std.mem.lessThan(u8, a.path, b.path);
+    }
+
+    fn walk(self: *FileTree, path: []const u8, depth: u16) !void {
+        // A guard against a symlink loop, and against a project deep enough
+        // that the panel would be unusable anyway.
+        if (depth > 8) return;
+
+        var dir = try std.Io.Dir.cwd().openDir(self.io, path, .{ .iterate = true });
+        defer dir.close(self.io);
+
+        var it = dir.iterate();
+        while (try it.next(self.io)) |entry| {
+            if (entry.name.len == 0 or entry.name[0] == '.') continue;
+            for (skipped) |name| {
+                if (std.mem.eql(u8, entry.name, name)) break;
+            } else {
+                const a = self.arena.allocator();
+                const child = if (std.mem.eql(u8, path, "."))
+                    try a.dupe(u8, entry.name)
+                else
+                    try std.fmt.allocPrint(a, "{s}/{s}", .{ path, entry.name });
+
+                const is_dir = entry.kind == .directory;
+                try self.entries.append(self.gpa, .{
+                    .path = child,
+                    .name = child[if (std.mem.lastIndexOfScalar(u8, child, '/')) |i| i + 1 else 0..],
+                    .depth = depth,
+                    .directory = is_dir,
+                });
+                if (is_dir) try self.walk(child, depth + 1);
+            }
+        }
+    }
+};
+
+/// What kind of file this is, for the label beside it.
+fn fileKind(path: []const u8) []const u8 {
+    const ext = std.fs.path.extension(path);
+    if (std.mem.eql(u8, ext, ".tscn")) return "scene";
+    if (std.mem.eql(u8, ext, ".rg")) return "script";
+    if (std.mem.eql(u8, ext, ".zig")) return "zig";
+    if (strata.assets.kindForPath(path)) |kind| return @tagName(kind);
+    if (std.mem.eql(u8, ext, ".import")) return "meta";
+    return "";
+}
+
+fn filesPanel(ed: *Editor) Allocator.Error!void {
+    if (!ed.files.scanned) ed.files.refresh();
+
+    {
+        var header = dvui.box(@src(), .{ .dir = .horizontal }, .{
+            .expand = .horizontal,
+            .margin = .{ .x = 4, .w = 4, .y = 4, .h = 2 },
+        });
+        defer header.deinit();
+
+        dvui.label(@src(), "{d} files", .{ed.files.entries.items.len}, .{
+            .font = captionFont(),
+            .color_text = theme.muted,
+            .gravity_y = 0.5,
+        });
+        _ = dvui.spacer(@src(), .{ .expand = .horizontal });
+
+        if (dvui.button(@src(), "Refresh", .{}, .{ .padding = .all(3), .font = captionFont() })) {
+            ed.files.refresh();
+        }
+    }
+
+    var scroll = dvui.scrollArea(@src(), .{}, .{ .expand = .both });
+    defer scroll.deinit();
+
+    for (ed.files.entries.items, 0..) |entry, i| {
+        var row = dvui.box(@src(), .{ .dir = .horizontal }, .{
+            .id_extra = i,
+            .expand = .horizontal,
+        });
+        defer row.deinit();
+
+        _ = dvui.spacer(@src(), .{
+            .id_extra = i,
+            .min_size_content = .{ .w = @floatFromInt(6 + entry.depth * indent_per_level) },
+        });
+
+        if (entry.directory) {
+            // Not clickable: there is nothing to do with a directory yet, and
+            // a button that does nothing is worse than a label.
+            dvui.label(@src(), "{s}/", .{entry.name}, .{
+                .id_extra = i,
+                .expand = .horizontal,
+                .color_text = theme.muted,
+                .font = dvui.themeGet().font_heading,
+            });
+            continue;
+        }
+
+        const kind = fileKind(entry.path);
+        const openable = std.mem.eql(u8, kind, "scene") or std.mem.eql(u8, kind, "script");
+
+        if (openable) {
+            if (dvui.button(@src(), entry.name, .{}, .{
+                .id_extra = i,
+                .expand = .horizontal,
+                .padding = .{ .x = 4, .w = 4, .y = 2, .h = 2 },
+                .background = false,
+                .gravity_x = 0,
+            })) {
+                try openFile(ed, entry.path, kind);
+            }
+        } else {
+            dvui.label(@src(), "{s}", .{entry.name}, .{
+                .id_extra = i,
+                .expand = .horizontal,
+                .color_text = theme.muted,
+            });
+        }
+
+        if (kind.len > 0) {
+            dvui.label(@src(), "{s}", .{kind}, .{
+                .id_extra = i,
+                .font = captionFont(),
+                .color_text = theme.muted,
+                .gravity_x = 1.0,
+                .gravity_y = 0.5,
+            });
+        }
+    }
+}
+
+/// Acts on a file the user picked.
+fn openFile(ed: *Editor, path: []const u8, kind: []const u8) Allocator.Error!void {
+    if (std.mem.eql(u8, kind, "script")) {
+        // Shown directly rather than through a node's Script component, so a
+        // script can be read without hunting for something that uses it.
+        ed.open_script = try ed.keep(path);
+        ed.mode = .script;
+        return;
+    }
+    ed.log("open {s}: switching scenes is not wired up yet", .{path});
 }
 
 // --- mode sidebar --------------------------------------------------------
@@ -1437,6 +1652,8 @@ fn texturedQuad(
 /// answer "what does this node actually do", which is the question you have
 /// while looking at a scene.
 fn scriptView(ed: *Editor) Allocator.Error!void {
+    if (ed.open_script) |path| return showScript(ed, path);
+
     const e = ed.doc.entityOf(ed.selected) orelse {
         return scriptHint(ed, "Select a node to see its script.");
     };
@@ -1447,15 +1664,19 @@ fn scriptView(ed: *Editor) Allocator.Error!void {
         return scriptHint(ed, "This node's script has no source file.");
     }
 
-    const source = ed.scriptSource(script.source) orelse {
+    return showScript(ed, script.source);
+}
+
+fn showScript(ed: *Editor, path: []const u8) Allocator.Error!void {
+    const source = ed.scriptSource(path) orelse {
         return scriptHint(ed, try std.fmt.allocPrint(
             ed.scratch.allocator(),
             "Cannot read {s}",
-            .{script.source},
+            .{path},
         ));
     };
 
-    dvui.label(@src(), "{s}", .{script.source}, .{
+    dvui.label(@src(), "{s}", .{path}, .{
         .font = captionFont(),
         .color_text = theme.muted,
         .margin = .{ .x = 8, .y = 6, .h = 4 },

@@ -25,8 +25,15 @@ pub const panel_viewport = "Viewport";
 pub const panel_scene = "Scene";
 pub const panel_inspector = "Inspector";
 pub const panel_output = "Output";
+pub const panel_files = "Files";
 
-pub const all_panels = [_]PanelId{ panel_viewport, panel_scene, panel_inspector, panel_output };
+pub const all_panels = [_]PanelId{
+    panel_viewport,
+    panel_scene,
+    panel_inspector,
+    panel_output,
+    panel_files,
+};
 
 pub const layout_file = "editor-layout.zon";
 
@@ -36,7 +43,10 @@ pub const layout_file = "editor-layout.zon";
 /// Built from a snapshot rather than with `splitLeaf`, because splitting
 /// always halves and the viewport deserves most of the window.
 pub fn buildDefault(gpa: Allocator) !DockLayout {
-    const scene_leaf: Snapshot.Tree = .{ .leaf = .{ .tabs = &.{panel_scene} } };
+    // Files shares the left column with the scene tree, as a tab rather than
+    // its own split: the two answer different questions about the same
+    // project and are rarely wanted at once.
+    const scene_leaf: Snapshot.Tree = .{ .leaf = .{ .tabs = &.{ panel_scene, panel_files } } };
     const viewport_leaf: Snapshot.Tree = .{ .leaf = .{ .tabs = &.{panel_viewport} } };
     const output_leaf: Snapshot.Tree = .{ .leaf = .{ .tabs = &.{panel_output} } };
     const inspector_leaf: Snapshot.Tree = .{ .leaf = .{ .tabs = &.{panel_inspector} } };

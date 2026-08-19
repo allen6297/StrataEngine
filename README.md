@@ -460,6 +460,29 @@ The screenshot is taken between rendering and presenting. Reading pixels
 back afterwards returns whatever the buffer swap left behind, which is
 either the previous frame or nothing at all.
 
+## | Files
+
+A panel showing the project as it is on disk, sharing the left column with
+the scene tree as a tab: the two answer different questions about the same
+project and are rarely wanted at once.
+
+Scanned on demand, not per frame. Walking a directory tree every frame
+would be the most expensive thing the editor does, and a project's files
+change on a human timescale — so Refresh is a button, which is honest
+about that rather than pretending to be live. Build directories are
+skipped by name; `zig-pkg` alone is tens of thousands of files and none of
+them belong to the project.
+
+Clicking a script opens it in Script mode without going through a node, so
+a script can be read without first hunting for something that uses it.
+Clicking a scene says it cannot open one yet rather than doing nothing —
+switching scenes means tearing down and rebuilding the world, hierarchy
+and document together, and none of the three has a reset path today.
+
+Adding the panel does not change a layout that was already saved, since
+`editor-layout.zon` wins over the default. It can be added from the Panels
+menu, or the file deleted to take the new default.
+
 ## | Modes
 
 A fixed-width sidebar down the left edge chooses what the central panel
