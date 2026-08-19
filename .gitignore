@@ -15,6 +15,9 @@ editor-layout.zon
 strata-frame.png
 strata-frame.bmp
 dist/
+# What the editor writes when Save is pressed with no scene open. A scratch
+# file by definition — the scenes worth keeping get a name.
+untitled.tscn
 
 # macOS
 .DS_Store
