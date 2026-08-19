@@ -152,6 +152,9 @@ const FontCache = struct {
     }
 };
 
+/// Which viewport a drag belongs to.
+const Space = enum { two_d, three_d };
+
 /// Which directions a viewport move is allowed in.
 ///
 /// `z` only ever applies in the 3D viewport; a 2D scene has no third axis to
@@ -200,6 +203,12 @@ const Facet = struct {
 
 const ViewportDrag = struct {
     id: NodeId,
+    /// Which viewport started this drag.
+    ///
+    /// Recorded rather than inferred from the node's components: a node may
+    /// carry both transforms, and probing for one of them commits the wrong
+    /// component — which undoes as a reset of a transform nobody touched.
+    space: Space = .two_d,
     /// 3D equivalents of `start` and `grab`, used by the 3D viewport. Kept in
     /// the same struct because a drag is a drag; only one pair is meaningful
     /// at a time, decided by which viewport started it.
@@ -1074,9 +1083,7 @@ fn handleViewport3DInput(
     wd: *dvui.WidgetData,
     rect: dvui.Rect.Physical,
     viewport: Vec2,
-    scale: f32,
 ) void {
-    _ = scale;
     for (dvui.events()) |*event| {
         if (!dvui.eventMatchSimple(event, wd)) continue;
 
@@ -1182,8 +1189,9 @@ fn arm3D(
 
     ed.moving = .{
         .id = id,
-        // Reused from the 2D drag, where it holds a Vec2. Here only x is
-        // meaningful: the grab is a distance along the drag axis on screen.
+        .space = .three_d,
+        // The 2D pair is unused in this space; `start3d` and `grab3d` are
+        // what a 3D drag reads.
         .start = .{},
         .grab = .{},
         .axis = axis,
@@ -1408,12 +1416,12 @@ fn viewport3D(
     viewport: Vec2,
     scale: f32,
 ) Allocator.Error!void {
-    handleViewport3DInput(ed, wd, rect, viewport, scale);
+    handleViewport3DInput(ed, wd, rect, viewport);
 
     const camera = ed.orbit.camera();
     try ed.draw_list_3d.build(ed.gpa, ed.world, camera, viewport);
 
-    drawGround3D(ed, camera, rect, viewport, scale);
+    drawGround3D(camera, rect, viewport, scale);
     try buildFacets(ed, camera, viewport);
 
     // Painter's algorithm: back to front, per triangle. Exact for separated
@@ -1543,7 +1551,6 @@ fn shade(color: strata.math.Color, normal: strata.math.Vec3) dvui.Color {
 /// A horizon grid on the y=0 plane, so the ground is findable and the scale is
 /// readable at a glance.
 fn drawGround3D(
-    ed: *Editor,
     camera: render3d.Camera3D,
     rect: dvui.Rect.Physical,
     viewport: Vec2,
@@ -1561,7 +1568,6 @@ fn drawGround3D(
         drawLine3D(vp, .init(t, 0, -extent), .init(t, 0, extent), if (i == 0) axis_z else faint, rect, viewport, scale);
         drawLine3D(vp, .init(-extent, 0, t), .init(extent, 0, t), if (i == 0) axis_x else faint, rect, viewport, scale);
     }
-    _ = ed;
 }
 
 /// Projects a world-space segment and draws it, or drops it if either end is
@@ -1799,6 +1805,7 @@ fn arm(ed: *Editor, id: NodeId, point: Vec2, viewport: Vec2, axis: Axis) bool {
 
     ed.moving = .{
         .id = id,
+        .space = .two_d,
         .start = transform.position,
         .grab = ed.camera.screenToWorld(point, viewport),
         .axis = axis,
@@ -1839,26 +1846,30 @@ fn finishMove(ed: *Editor) void {
 
     const e = ed.doc.entityOf(drag.id) orelse return;
 
-    // Whichever viewport ran the drag left its result in the matching
-    // transform, so the commit follows the component rather than a mode flag.
-    if (ed.world.get(strata.scene.Transform3D, e)) |transform| {
-        const final = transform.position;
-        // Put the original back first, so the document records the move the
-        // user actually made rather than a no-op from the dragged value to
-        // itself.
-        transform.position = drag.start3d;
-        ed.doc.setField(drag.id, "transform3d", "position", .tuple3(final.x, final.y, final.z)) catch {
-            transform.position = final;
-        };
-        return;
+    // The drag knows which space it ran in. Asking the node instead would
+    // pick the wrong component whenever it carries both transforms, and the
+    // resulting undo entry resets a transform the user never touched.
+    switch (drag.space) {
+        .three_d => {
+            const transform = ed.world.get(strata.scene.Transform3D, e) orelse return;
+            const final = transform.position;
+            // The original goes back first, so the document records the move
+            // that was made rather than a no-op from the dragged value to
+            // itself.
+            transform.position = drag.start3d;
+            ed.doc.setField(drag.id, "transform3d", "position", .tuple3(final.x, final.y, final.z)) catch {
+                transform.position = final;
+            };
+        },
+        .two_d => {
+            const transform = ed.world.get(strata.scene.Transform2D, e) orelse return;
+            const final = transform.position;
+            transform.position = drag.start;
+            ed.doc.setField(drag.id, "transform2d", "position", .tuple2(final.x, final.y)) catch {
+                transform.position = final;
+            };
+        },
     }
-
-    const transform = ed.world.get(strata.scene.Transform2D, e) orelse return;
-    const final = transform.position;
-    transform.position = drag.start;
-    ed.doc.setField(drag.id, "transform2d", "position", .tuple2(final.x, final.y)) catch {
-        transform.position = final;
-    };
 }
 
 /// The world basis a node's local position is expressed in.
