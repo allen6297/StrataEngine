@@ -11,6 +11,8 @@
 
 const std = @import("std");
 
+const Vec2 = @import("math.zig").Vec2;
+
 pub const c = @cImport({
     @cInclude("SDL3/SDL.h");
 });
@@ -49,6 +51,16 @@ pub const Input = struct {
     keys_pressed_len: u8 = 0,
     ctrl: bool = false,
     shift: bool = false,
+
+    /// Pointer position in the same pixel space `width` and `height` are in,
+    /// which is the space the draw list and UI rectangles use. SDL reports the
+    /// mouse in window units, so this is scaled by the pixel density — on a
+    /// HiDPI display the two differ by a factor of two and a UI hit test would
+    /// land at half the distance from the corner it should.
+    mouse: Vec2 = .{},
+    /// Left button, held rather than edge-triggered. Edges are derived by
+    /// whoever needs them, the same way the keyboard's are.
+    mouse_down: bool = false,
 
     pub fn pressed(self: *const Input, key: Key) bool {
         for (self.keys_pressed[0..self.keys_pressed_len]) |k| {
@@ -144,6 +156,18 @@ pub const Window = struct {
         _ = c.SDL_GetWindowSizeInPixels(self.handle, &w, &h);
         input.width = @intCast(@max(w, 0));
         input.height = @intCast(@max(h, 0));
+
+        var mx: f32 = 0;
+        var my: f32 = 0;
+        const buttons = c.SDL_GetMouseState(&mx, &my);
+        input.mouse_down = (buttons & c.SDL_BUTTON_LMASK) != 0;
+
+        // Into pixels, to match `width` and `height` above. A density of zero
+        // means SDL could not say, which is not a reason to put the pointer in
+        // the corner.
+        const density = c.SDL_GetWindowPixelDensity(self.handle);
+        const scale = if (density > 0) density else 1;
+        input.mouse = .init(mx * scale, my * scale);
 
         const now = c.SDL_GetTicksNS();
         const elapsed = now -| self.last_ticks;

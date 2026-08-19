@@ -146,6 +146,76 @@ pub const Color = struct {
     }
 };
 
+/// An axis-aligned rectangle, as a corner and an extent.
+///
+/// Position-and-size rather than min-and-max because that is how UI is
+/// authored and how nearly everything reads it back; the far corner is one
+/// addition away and `max` is there for the cases that want it. Sizes are
+/// never negative — a rectangle whose far corner is behind its near one has no
+/// area, and letting one exist would mean every consumer handling it.
+pub const Rect = struct {
+    position: Vec2 = .{},
+    size: Vec2 = .{},
+
+    pub fn init(x: f32, y: f32, w: f32, h: f32) Rect {
+        return .{ .position = .init(x, y), .size = .init(@max(w, 0), @max(h, 0)) };
+    }
+
+    /// From two corners in any order, so a solver can subtract without first
+    /// working out which way round the answer came out.
+    pub fn fromCorners(a: Vec2, b: Vec2) Rect {
+        return .{
+            .position = .init(@min(a.x, b.x), @min(a.y, b.y)),
+            .size = .init(@abs(b.x - a.x), @abs(b.y - a.y)),
+        };
+    }
+
+    /// The far corner: bottom-right, with Y running down the screen.
+    pub fn max(r: Rect) Vec2 {
+        return r.position.add(r.size);
+    }
+
+    pub fn center(r: Rect) Vec2 {
+        return r.position.add(r.size.scaled(0.5));
+    }
+
+    pub fn contains(r: Rect, p: Vec2) bool {
+        return p.x >= r.position.x and p.y >= r.position.y and
+            p.x <= r.position.x + r.size.x and p.y <= r.position.y + r.size.y;
+    }
+
+    /// Shrinks by `by.x` at each side and `by.y` at top and bottom.
+    ///
+    /// One vector rather than four edges: padding that differs per side is a
+    /// rarer want than padding that does not, and four fields to fill in for
+    /// the common case is the wrong trade. A negative component grows the
+    /// rectangle, which costs nothing to allow.
+    pub fn inset(r: Rect, by: Vec2) Rect {
+        return .init(
+            r.position.x + by.x,
+            r.position.y + by.y,
+            r.size.x - by.x * 2,
+            r.size.y - by.y * 2,
+        );
+    }
+
+    /// Top-left, top-right, bottom-right, bottom-left — the order a `Quad`
+    /// wants its corners in, so a rectangle can be drawn without reordering.
+    pub fn corners(r: Rect) [4]Vec2 {
+        const far = r.max();
+        return .{
+            r.position,
+            .init(far.x, r.position.y),
+            far,
+            .init(r.position.x, far.y),
+        };
+    }
+
+    pub fn approxEql(a: Rect, b: Rect, tol: f32) bool {
+        return a.position.approxEql(b.position, tol) and a.size.approxEql(b.size, tol);
+    }
+};
+
 /// A 3x3 matrix held as three column vectors.
 pub const Mat3 = struct {
     c0: Vec3 = .{ .x = 1 },
@@ -609,4 +679,46 @@ test "a degenerate basis gives identity normals rather than NaN" {
     const flat: Affine3D = .fromTRS(.zero, .identity, .init(0, 1, 1));
     const n = Mat4.normalBasis(flat);
     try std.testing.expect(!std.math.isNan(n.c0.x));
+}
+
+test "a rect knows its own corners and centre" {
+    const r: Rect = .init(10, 20, 100, 50);
+    try std.testing.expect(r.max().approxEql(.init(110, 70), 1e-5));
+    try std.testing.expect(r.center().approxEql(.init(60, 45), 1e-5));
+
+    // Top-left, top-right, bottom-right, bottom-left: the order a Quad wants.
+    const c = r.corners();
+    try std.testing.expect(c[0].approxEql(.init(10, 20), 1e-5));
+    try std.testing.expect(c[1].approxEql(.init(110, 20), 1e-5));
+    try std.testing.expect(c[2].approxEql(.init(110, 70), 1e-5));
+    try std.testing.expect(c[3].approxEql(.init(10, 70), 1e-5));
+}
+
+test "a rect never has a negative size" {
+    // Both constructors are fed a far corner behind the near one, which is
+    // what an over-inset UI rectangle produces.
+    try std.testing.expect(Rect.init(0, 0, -30, -5).size.approxEql(.zero, 1e-5));
+
+    const flipped: Rect = .fromCorners(.init(80, 60), .init(20, 10));
+    try std.testing.expect(flipped.approxEql(.init(20, 10, 60, 50), 1e-5));
+}
+
+test "contains counts the border as inside" {
+    const r: Rect = .init(0, 0, 10, 10);
+    try std.testing.expect(r.contains(.init(5, 5)));
+    // Clicking a border is not a miss, which matches the quad hit test.
+    try std.testing.expect(r.contains(.init(0, 0)));
+    try std.testing.expect(r.contains(.init(10, 10)));
+    try std.testing.expect(!r.contains(.init(10.5, 5)));
+    try std.testing.expect(!r.contains(.init(5, -0.5)));
+}
+
+test "inset shrinks a rect on all four sides" {
+    const r: Rect = .init(10, 20, 200, 100);
+    try std.testing.expect(r.inset(.init(16, 8)).approxEql(.init(26, 28, 168, 84), 1e-5));
+
+    // A negative component grows it, and padding larger than the rect
+    // collapses rather than inverting.
+    try std.testing.expect(r.inset(.init(-5, 0)).approxEql(.init(5, 20, 210, 100), 1e-5));
+    try std.testing.expect(r.inset(.init(500, 500)).size.approxEql(.zero, 1e-5));
 }

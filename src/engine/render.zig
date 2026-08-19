@@ -25,10 +25,12 @@ const ecs = @import("ecs.zig");
 const math = @import("math.zig");
 const scene = @import("scene.zig");
 const text = @import("text.zig");
+const ui = @import("ui.zig");
 
 const Entity = ecs.Entity;
 const World = ecs.World;
 const Vec2 = math.Vec2;
+const Rect = math.Rect;
 const Color = math.Color;
 const AssetId = assets.AssetId;
 const Transform2D = scene.Transform2D;
@@ -309,7 +311,9 @@ pub const Anchor = enum {
     centre,
 };
 
-pub const Align = enum { left, centre, right };
+pub const HAlign = enum { left, centre, right };
+
+pub const VAlign = enum { top, middle, bottom };
 
 pub const Label = struct {
     pub const component_name = "label";
@@ -319,9 +323,15 @@ pub const Label = struct {
     /// using three sizes builds three atlases.
     size: f32 = 24,
     color: Color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
+    /// Ignored when the node also has a `ui.Control`: a control already says
+    /// where its rectangle is, and two answers to that would only disagree.
     anchor: Anchor = .world,
-    /// Which end of the text the node's position refers to.
-    alignment: Align = .left,
+    /// Which end of the text the node's position refers to — or, on a control,
+    /// where the text sits across its rectangle.
+    alignment: HAlign = .left,
+    /// Where the text sits down the rectangle. Only read on a control; without
+    /// one there is no height to place it in.
+    valign: VAlign = .top,
 };
 
 /// Supplies the glyph atlas for a given pixel size.
@@ -446,6 +456,11 @@ pub const DrawList = struct {
         // that needs to be behind text is not text.
         if (world.pool(Label)) |pool| {
             for (pool.entities(), pool.values()) |e, label| {
+                // A label on a control belongs to the UI pass, which places it
+                // against a laid-out rectangle. Emitting it here as well draws
+                // a second copy — and since a control carries no `Transform2D`
+                // to project, that copy piles up at the anchor origin.
+                if (world.has(ui.Control, e)) continue;
                 try self.emitLabel(gpa, world, e, camera, viewport, screen, label, fonts);
             }
         }
@@ -489,9 +504,27 @@ pub const DrawList = struct {
             .right => offset.x - width,
         };
 
+        try self.emitGlyphs(gpa, e, screen, atlas, label, .init(start_x, offset.y));
+    }
+
+    /// One quad per glyph, with the top-left of the text at `top_left`.
+    ///
+    /// Split out from `emitLabel` because a label on a `ui.Control` works out
+    /// that corner from a laid-out rectangle instead of from a transform, and
+    /// nothing after that differs — duplicating the glyph run for the second
+    /// caller is how the two quietly stop agreeing about kerning.
+    fn emitGlyphs(
+        self: *DrawList,
+        gpa: Allocator,
+        e: Entity,
+        screen: Bounds,
+        atlas: *text.Atlas,
+        label: Label,
+        top_left: Vec2,
+    ) Allocator.Error!void {
         // The pen sits on the baseline, and a caller thinks in terms of the
         // top of the text, so the ascent is added once here.
-        var pen: Vec2 = .init(start_x, offset.y + atlas.metrics.ascent);
+        var pen: Vec2 = .init(top_left.x, top_left.y + atlas.metrics.ascent);
         var previous: ?u21 = null;
 
         var it = text.codepoints(label.text);
@@ -569,6 +602,124 @@ pub const DrawList = struct {
             return;
         }
         try self.quads.append(gpa, quad);
+    }
+
+    /// Appends the UI layer: one quad per painted control, plus a quad per
+    /// glyph for any control carrying a `Label`.
+    ///
+    /// **Call this after `build`/`buildAll`, which clear the list.** UI draws
+    /// over the scene for the same reason text does — anything that has to be
+    /// behind the interface is not the interface.
+    ///
+    /// Controls are taken in the order `layout` resolved rather than from the
+    /// component pools, because UI paint order is tree order: a panel must land
+    /// before the children sitting on it, and a sparse set's dense array is in
+    /// insertion-and-swap order, which is not that.
+    ///
+    /// No camera anywhere in here. Control rectangles are already screen-space,
+    /// which is the whole point of laying UI out against the viewport.
+    pub fn buildUI(
+        self: *DrawList,
+        gpa: Allocator,
+        world: *const World,
+        layout: *const ui.Layout,
+        viewport: Vec2,
+        sizes: TextureSizes,
+        fonts: Fonts,
+    ) Allocator.Error!void {
+        const screen: Bounds = .{ .min = .{}, .max = viewport };
+
+        for (layout.order.items) |e| {
+            const control = world.get(ui.Control, e) orelse continue;
+            if (!control.visible_in_tree) continue;
+
+            // Background first, then the picture, then the text: one node can
+            // carry all of them, and that is the order they stack in.
+            if (world.get(ui.Panel, e)) |panel| {
+                try self.emitRect(gpa, e, screen, control.rect, panel.color, .none, full_uv);
+            }
+
+            // A button is a panel whose colour is a function of the pointer,
+            // so it fills the same slot in the stack.
+            if (world.get(ui.Button, e)) |button| {
+                try self.emitRect(gpa, e, screen, control.rect, button.color(), .none, full_uv);
+            }
+
+            if (world.get(ui.TextureRect, e)) |picture| {
+                const natural = sizes.lookup(sizes.ctx, picture.texture);
+                const placed = picture.place(control.rect, natural);
+                try self.emitRect(gpa, e, screen, placed, picture.color, picture.texture, full_uv);
+            }
+
+            if (world.get(Label, e)) |label| {
+                try self.emitUILabel(gpa, e, screen, control.rect, label.*, fonts);
+            }
+        }
+    }
+
+    /// A screen-space rectangle, already positioned. No transform and no
+    /// camera, so unlike `emit` there is nothing to project.
+    fn emitRect(
+        self: *DrawList,
+        gpa: Allocator,
+        e: Entity,
+        screen: Bounds,
+        rect: Rect,
+        color: Color,
+        texture: AssetId,
+        uv: Bounds,
+    ) Allocator.Error!void {
+        // A collapsed control — over-inset, or hidden by being sized to
+        // nothing — has no picture to draw and would only add an empty quad
+        // for picking to trip over.
+        if (rect.size.x <= 0 or rect.size.y <= 0) return;
+
+        const quad: Quad = .{
+            .corners = rect.corners(),
+            .entity = e,
+            .color = color,
+            .texture = texture,
+            .uv = uv,
+        };
+
+        if (!quad.bounds().overlaps(screen)) {
+            self.culled += 1;
+            return;
+        }
+        try self.quads.append(gpa, quad);
+    }
+
+    /// A label placed inside a control's rectangle rather than at a node's
+    /// position, which is what makes text follow a resizing panel.
+    fn emitUILabel(
+        self: *DrawList,
+        gpa: Allocator,
+        e: Entity,
+        screen: Bounds,
+        rect: Rect,
+        label: Label,
+        fonts: Fonts,
+    ) Allocator.Error!void {
+        if (label.text.len == 0) return;
+        const atlas = fonts.atlas(fonts.ctx, label.size) orelse return;
+        const width = atlas.measure(label.text) catch return;
+
+        const x = switch (label.alignment) {
+            .left => rect.position.x,
+            .centre => rect.center().x - width * 0.5,
+            .right => rect.max().x - width,
+        };
+        // Against the line height rather than the ascent, so a line of text
+        // centred in a box sits where the eye expects whether or not the
+        // string happens to contain a descender.
+        const line = atlas.metrics.line_height;
+        const y = switch (label.valign) {
+            .top => rect.position.y,
+            .middle => rect.center().y - line * 0.5,
+            .bottom => rect.max().y - line,
+        };
+
+        try self.emitGlyphs(gpa, e, screen, atlas, label, .init(x, y));
     }
 };
 
@@ -983,7 +1134,7 @@ test "alignment moves the text relative to the node" {
     var provider: TestFonts = .{ .atlas = &atlas };
 
     var starts: [3]f32 = undefined;
-    for ([_]Align{ .left, .centre, .right }, 0..) |alignment, i| {
+    for ([_]HAlign{ .left, .centre, .right }, 0..) |alignment, i| {
         var f: Fixture = .init(gpa);
         defer f.deinit();
 
@@ -1030,4 +1181,315 @@ test "text off the edge of the screen is culled" {
 
     try testing.expectEqual(@as(usize, 0), list.quads.items.len);
     try testing.expect(list.culled > 0);
+}
+
+// --- the UI layer --------------------------------------------------------
+
+/// Fixed texture dimensions, for the stretch modes that need to know them.
+const TestSizes = struct {
+    size: Vec2,
+
+    fn sizes(self: *TestSizes) TextureSizes {
+        return .{ .ctx = self, .lookup = lookup };
+    }
+
+    fn lookup(ctx: ?*anyopaque, id: AssetId) ?Vec2 {
+        _ = id;
+        const self: *TestSizes = @ptrCast(@alignCast(ctx.?));
+        return self.size;
+    }
+};
+
+/// A control plus whatever draws in it, laid out against `viewport`.
+fn uiFixture(f: *Fixture, layout: *ui.Layout, viewport: Vec2) !void {
+    try f.tree.refresh(&f.world, f.gpa);
+    try layout.build(f.gpa, &f.tree, &f.world, viewport);
+}
+
+test "a panel draws its control's rectangle in screen space" {
+    const gpa = testing.allocator;
+    var f: Fixture = .init(gpa);
+    defer f.deinit();
+
+    const e = try f.world.create();
+    try f.tree.addRoot(&f.world, e);
+    _ = try f.world.add(e, ui.Control{
+        .offset_min = .init(40, 20),
+        .offset_max = .init(240, 100),
+    });
+    _ = try f.world.add(e, ui.Panel{});
+
+    var layout: ui.Layout = .empty;
+    defer layout.deinit(gpa);
+    try uiFixture(&f, &layout, .init(800, 600));
+
+    var list: DrawList = .empty;
+    defer list.deinit(gpa);
+    try list.buildUI(gpa, &f.world, &layout, .init(800, 600), .none, .none);
+
+    try testing.expectEqual(@as(usize, 1), list.quads.items.len);
+    const b = list.quads.items[0].bounds();
+    try testing.expect(b.min.approxEql(.init(40, 20), eps));
+    try testing.expect(b.max.approxEql(.init(240, 100), eps));
+    try testing.expectEqual(e, list.quads.items[0].entity);
+}
+
+test "a panned camera does not move the UI" {
+    const gpa = testing.allocator;
+    var f: Fixture = .init(gpa);
+    defer f.deinit();
+
+    const e = try f.world.create();
+    try f.tree.addRoot(&f.world, e);
+    _ = try f.world.add(e, ui.Control{});
+    _ = try f.world.add(e, ui.Panel{});
+
+    var layout: ui.Layout = .empty;
+    defer layout.deinit(gpa);
+    try uiFixture(&f, &layout, .init(800, 600));
+
+    // buildUI takes no camera at all, so the only way this could fail is if
+    // one crept in. Worth pinning: a HUD that scrolls with the world is the
+    // bug anchors exist to prevent.
+    var list: DrawList = .empty;
+    defer list.deinit(gpa);
+    try list.buildUI(gpa, &f.world, &layout, .init(800, 600), .none, .none);
+    const before = list.quads.items[0].bounds();
+
+    try list.buildUI(gpa, &f.world, &layout, .init(800, 600), .none, .none);
+    try testing.expect(list.quads.items[1].bounds().min.approxEql(before.min, eps));
+}
+
+test "the UI layer lands on top of the scene, in tree order" {
+    const gpa = testing.allocator;
+    var f: Fixture = .init(gpa);
+    defer f.deinit();
+
+    const sprite = try f.rect(.none, .init(0, 0), .init(50, 50));
+
+    const panel = try f.world.create();
+    try f.tree.addRoot(&f.world, panel);
+    _ = try f.world.add(panel, ui.Control{ .offset_max = .init(400, 300) });
+    _ = try f.world.add(panel, ui.Panel{});
+
+    const child = try f.world.create();
+    try f.tree.addRoot(&f.world, child);
+    try f.tree.setParent(&f.world, child, panel);
+    _ = try f.world.add(child, ui.Control{ .offset_max = .init(80, 30) });
+    _ = try f.world.add(child, ui.Panel{});
+
+    try f.propagate();
+
+    var layout: ui.Layout = .empty;
+    defer layout.deinit(gpa);
+    try uiFixture(&f, &layout, .init(800, 600));
+
+    var list: DrawList = .empty;
+    defer list.deinit(gpa);
+    try list.buildAll(gpa, &f.world, .{}, .init(800, 600), .none, .none);
+    try list.buildUI(gpa, &f.world, &layout, .init(800, 600), .none, .none);
+
+    // Scene first, then the panel, then what sits on it — which is also the
+    // order `pick` walks backwards, so a click on the overlap hits the child.
+    try testing.expectEqual(@as(usize, 3), list.quads.items.len);
+    try testing.expectEqual(sprite, list.quads.items[0].entity);
+    try testing.expectEqual(panel, list.quads.items[1].entity);
+    try testing.expectEqual(child, list.quads.items[2].entity);
+    try testing.expectEqual(child, list.pick(.init(40, 15)));
+}
+
+test "a hidden or collapsed control draws nothing" {
+    const gpa = testing.allocator;
+    var f: Fixture = .init(gpa);
+    defer f.deinit();
+
+    const hidden = try f.world.create();
+    try f.tree.addRoot(&f.world, hidden);
+    _ = try f.world.add(hidden, ui.Control{ .visible = false });
+    _ = try f.world.add(hidden, ui.Panel{});
+
+    // Sized to nothing: a quad here would be invisible but still pickable.
+    const collapsed = try f.world.create();
+    try f.tree.addRoot(&f.world, collapsed);
+    _ = try f.world.add(collapsed, ui.Control{ .offset_max = .zero });
+    _ = try f.world.add(collapsed, ui.Panel{});
+
+    var layout: ui.Layout = .empty;
+    defer layout.deinit(gpa);
+    try uiFixture(&f, &layout, .init(800, 600));
+
+    var list: DrawList = .empty;
+    defer list.deinit(gpa);
+    try list.buildUI(gpa, &f.world, &layout, .init(800, 600), .none, .none);
+
+    try testing.expectEqual(@as(usize, 0), list.quads.items.len);
+}
+
+test "a texture rect honours its stretch mode" {
+    const gpa = testing.allocator;
+    var f: Fixture = .init(gpa);
+    defer f.deinit();
+
+    const id = try assets.AssetId.parse("a3f9e2c1");
+    const e = try f.world.create();
+    try f.tree.addRoot(&f.world, e);
+    _ = try f.world.add(e, ui.Control{ .offset_max = .init(200, 100) });
+    _ = try f.world.add(e, ui.TextureRect{ .texture = id, .stretch = .keep_aspect });
+
+    var provider: TestSizes = .{ .size = .init(50, 50) };
+    var layout: ui.Layout = .empty;
+    defer layout.deinit(gpa);
+    try uiFixture(&f, &layout, .init(800, 600));
+
+    var list: DrawList = .empty;
+    defer list.deinit(gpa);
+    try list.buildUI(gpa, &f.world, &layout, .init(800, 600), provider.sizes(), .none);
+
+    // Square image in a 200x100 box: height is the tighter fit, so 100x100
+    // centred across the width.
+    try testing.expectEqual(@as(usize, 1), list.quads.items.len);
+    try testing.expectEqual(id, list.quads.items[0].texture);
+    const b = list.quads.items[0].bounds();
+    try testing.expect(b.min.approxEql(.init(50, 0), eps));
+    try testing.expect(b.max.approxEql(.init(150, 100), eps));
+}
+
+test "a control's label is placed in its rectangle, not at a node position" {
+    const gpa = testing.allocator;
+    const bytes = (try openTestFont(gpa)) orelse return error.SkipZigTest;
+    defer gpa.free(bytes);
+
+    var font = try text.Font.open(bytes);
+    defer font.close();
+    var atlas: text.Atlas = try .init(gpa, &font, 24, @enumFromInt(9001), 512);
+    defer atlas.deinit();
+    var provider: TestFonts = .{ .atlas = &atlas };
+
+    var f: Fixture = .init(gpa);
+    defer f.deinit();
+
+    // Bottom-right of a wide box, so both alignments have somewhere to move to.
+    const e = try f.world.create();
+    try f.tree.addRoot(&f.world, e);
+    _ = try f.world.add(e, ui.Control{
+        .offset_min = .init(100, 100),
+        .offset_max = .init(500, 300),
+    });
+    _ = try f.world.add(e, Label{ .text = "Play", .alignment = .right, .valign = .bottom });
+
+    var layout: ui.Layout = .empty;
+    defer layout.deinit(gpa);
+    try uiFixture(&f, &layout, .init(800, 600));
+
+    var list: DrawList = .empty;
+    defer list.deinit(gpa);
+    try list.buildUI(gpa, &f.world, &layout, .init(800, 600), .none, provider.fonts());
+
+    try testing.expectEqual(@as(usize, 4), list.quads.items.len);
+
+    var b = list.quads.items[0].bounds();
+    for (list.quads.items[1..]) |quad| {
+        const q = quad.bounds();
+        b.min.x = @min(b.min.x, q.min.x);
+        b.min.y = @min(b.min.y, q.min.y);
+        b.max.x = @max(b.max.x, q.max.x);
+        b.max.y = @max(b.max.y, q.max.y);
+    }
+
+    // Right-aligned means the text ends at the rectangle's right edge, and
+    // bottom-aligned that it sits in the last line's worth of height. Both
+    // within a couple of pixels: a glyph's ink can overhang the advance width
+    // the alignment was measured from, so exact equality would be wrong.
+    try testing.expectApproxEqAbs(@as(f32, 500), b.max.x, 3);
+    try testing.expectApproxEqAbs(@as(f32, 300), b.max.y, 3);
+
+    // And it really moved: neither edge is anywhere near the top-left default.
+    try testing.expect(b.min.x > 400);
+    try testing.expect(b.min.y > 250);
+}
+
+test "moving a control moves its label with it" {
+    const gpa = testing.allocator;
+    const bytes = (try openTestFont(gpa)) orelse return error.SkipZigTest;
+    defer gpa.free(bytes);
+
+    var font = try text.Font.open(bytes);
+    defer font.close();
+    var atlas: text.Atlas = try .init(gpa, &font, 24, @enumFromInt(9001), 512);
+    defer atlas.deinit();
+    var provider: TestFonts = .{ .atlas = &atlas };
+
+    var f: Fixture = .init(gpa);
+    defer f.deinit();
+
+    // Anchored to the bottom-right corner, which is the case that only works
+    // if layout re-runs against the new viewport.
+    const e = try f.world.create();
+    try f.tree.addRoot(&f.world, e);
+    _ = try f.world.add(e, ui.Control{
+        .anchor_min = .init(1, 1),
+        .anchor_max = .init(1, 1),
+        .offset_min = .init(-120, -40),
+        .offset_max = .zero,
+    });
+    _ = try f.world.add(e, Label{ .text = "FPS" });
+
+    var layout: ui.Layout = .empty;
+    defer layout.deinit(gpa);
+
+    var list: DrawList = .empty;
+    defer list.deinit(gpa);
+
+    try uiFixture(&f, &layout, .init(800, 600));
+    try list.buildUI(gpa, &f.world, &layout, .init(800, 600), .none, provider.fonts());
+    const small = list.quads.items[0].bounds().min;
+
+    try uiFixture(&f, &layout, .init(1200, 900));
+    try list.buildUI(gpa, &f.world, &layout, .init(1200, 900), .none, provider.fonts());
+    const large = list.quads.items[list.quads.items.len - 3].bounds().min;
+
+    // The window grew by 400x300 and the corner-pinned text went with it.
+    try testing.expect(large.sub(small).approxEql(.init(400, 300), 1e-3));
+}
+
+test "a label on a control is drawn once, by the UI pass" {
+    const gpa = testing.allocator;
+    const bytes = (try openTestFont(gpa)) orelse return error.SkipZigTest;
+    defer gpa.free(bytes);
+
+    var font = try text.Font.open(bytes);
+    defer font.close();
+    var atlas: text.Atlas = try .init(gpa, &font, 24, @enumFromInt(9001), 512);
+    defer atlas.deinit();
+    var provider: TestFonts = .{ .atlas = &atlas };
+
+    var f: Fixture = .init(gpa);
+    defer f.deinit();
+
+    const e = try f.world.create();
+    try f.tree.addRoot(&f.world, e);
+    _ = try f.world.add(e, ui.Control{
+        .offset_min = .init(200, 150),
+        .offset_max = .init(400, 200),
+    });
+    _ = try f.world.add(e, Label{ .text = "Menu" });
+
+    var layout: ui.Layout = .empty;
+    defer layout.deinit(gpa);
+    try uiFixture(&f, &layout, .init(800, 600));
+
+    var list: DrawList = .empty;
+    defer list.deinit(gpa);
+
+    // The scene pass must leave it alone. It has no `Transform2D` to project,
+    // so a second copy would land on the anchor origin — every UI label in the
+    // scene piled up in the top-left corner.
+    try list.buildAll(gpa, &f.world, .{}, .init(800, 600), .none, provider.fonts());
+    try testing.expectEqual(@as(usize, 0), list.quads.items.len);
+
+    try list.buildUI(gpa, &f.world, &layout, .init(800, 600), .none, provider.fonts());
+    try testing.expectEqual(@as(usize, 4), list.quads.items.len);
+    for (list.quads.items) |quad| {
+        try testing.expect(quad.bounds().min.x >= 200);
+    }
 }

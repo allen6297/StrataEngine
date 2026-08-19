@@ -1,0 +1,99 @@
+[node type="Node2D" name="World"]
+
+[node type="ColorRect" name="Ground" parent="."]
+transform2d/position = (0, 220)
+colorrect/size = (900, 60)
+colorrect/color = (0.24, 0.3, 0.28, 1)
+
+[node type="ColorRect" name="Player" parent="."]
+transform2d/position = (-60, 120)
+colorrect/size = (60, 90)
+colorrect/color = (0.9, 0.45, 0.3, 1)
+
+[node type="Panel" name="HUD" parent="."]
+control/anchor_max = (1, 0)
+control/offset_max = (0, 56)
+panel/color = (0.09, 0.1, 0.14, 0.85)
+
+[node type="UILabel" name="Score" parent="HUD"]
+label/text = "Score  12,480"
+label/size = 22
+label/valign = "middle"
+control/anchor_max = (0, 1)
+control/offset_min = (20, 0)
+control/offset_max = (240, 0)
+
+[node type="UILabel" name="Lives" parent="HUD"]
+label/text = "Lives  3"
+label/size = 22
+label/alignment = "right"
+label/valign = "middle"
+control/anchor_min = (1, 0)
+control/anchor_max = (1, 1)
+control/offset_min = (-160, 0)
+control/offset_max = (-20, 0)
+
+[node type="Panel" name="Dialog" parent="."]
+control/anchor_min = (0.5, 0.5)
+control/anchor_max = (0.5, 0.5)
+control/offset_min = (-180, -140)
+control/offset_max = (180, 140)
+panel/color = (0.16, 0.17, 0.23, 0.96)
+
+[node type="VBoxContainer" name="Body" parent="Dialog"]
+control/anchor_max = (1, 1)
+control/offset_max = (0, 0)
+vbox/separation = 12
+vbox/padding = (20, 20)
+
+[node type="UILabel" name="Title" parent="Dialog/Body"]
+label/text = "Paused"
+label/size = 28
+label/alignment = "centre"
+label/valign = "middle"
+control/offset_max = (0, 44)
+
+[node type="UILabel" name="Detail" parent="Dialog/Body"]
+label/text = "The game is waiting."
+label/size = 16
+label/color = (0.65, 0.68, 0.78, 1)
+label/alignment = "centre"
+control/offset_max = (0, 24)
+control/grow = 1
+
+[node type="HBoxContainer" name="Buttons" parent="Dialog/Body"]
+control/offset_max = (0, 44)
+hbox/separation = 12
+
+[node type="Button" name="Resume" parent="Dialog/Body/Buttons"]
+label/text = "Resume"
+label/size = 20
+label/alignment = "centre"
+label/valign = "middle"
+control/grow = 1
+
+[node type="Button" name="Quit" parent="Dialog/Body/Buttons"]
+label/text = "Quit"
+label/size = 20
+label/alignment = "centre"
+label/valign = "middle"
+control/grow = 1
+button/normal = (0.36, 0.28, 0.34, 1)
+button/hover = (0.46, 0.35, 0.43, 1)
+button/pressed = (0.27, 0.21, 0.26, 1)
+
+[node type="Panel" name="Footer" parent="."]
+control/anchor_min = (0, 1)
+control/anchor_max = (1, 1)
+control/offset_min = (0, -32)
+control/offset_max = (0, 0)
+panel/color = (0.09, 0.1, 0.14, 0.85)
+
+[node type="UILabel" name="Hint" parent="Footer"]
+label/text = "Esc to quit"
+label/size = 16
+label/color = (0.65, 0.68, 0.78, 1)
+label/valign = "middle"
+control/anchor_max = (1, 1)
+control/offset_min = (16, 0)
+control/offset_max = (0, 0)

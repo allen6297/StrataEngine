@@ -56,6 +56,12 @@ pub const builtin_registry: Registry = .init(
         @import("render.zig").Label,
         @import("render.zig").AnimatedSprite2D,
         @import("animation.zig").Tween2D,
+        @import("ui.zig").Control,
+        @import("ui.zig").Panel,
+        @import("ui.zig").TextureRect,
+        @import("ui.zig").VBoxContainer,
+        @import("ui.zig").HBoxContainer,
+        @import("ui.zig").Button,
     },
     &.{
         .{ .name = "Node", .components = &.{} },
@@ -75,6 +81,27 @@ pub const builtin_registry: Registry = .init(
         .{ .name = "RigidBody2D", .components = &.{ "transform2d", "rigidbody2d", "collisionshape2d" } },
         .{ .name = "CollisionShape2D", .components = &.{ "transform2d", "collisionshape2d" } },
         .{ .name = "CharacterBody2D", .components = &.{ "transform2d", "rigidbody2d", "collisionshape2d", "character2d" } },
+        // UI. No `transform2d` anywhere here: a control is positioned by
+        // anchors against its parent's rectangle, not by a transform.
+        .{ .name = "Control", .components = &.{"control"} },
+        .{ .name = "Panel", .components = &.{ "control", "panel" } },
+        .{ .name = "TextureRect", .components = &.{ "control", "texturerect" } },
+        // `Label` is already taken by the world-space one, which is a
+        // different thing: it follows a node through the camera rather than
+        // sitting in a laid-out rectangle. Same component, two placements.
+        .{ .name = "UILabel", .components = &.{ "control", "label" } },
+        // Containers are controls that place their children, so the bundle is
+        // the base plus the stacking rule. Two node types rather than one with
+        // an axis, because a bundle cannot set a field and both would
+        // otherwise be the same node under different names.
+        .{ .name = "VBoxContainer", .components = &.{ "control", "vbox" } },
+        .{ .name = "HBoxContainer", .components = &.{ "control", "hbox" } },
+        // The label is in the bundle because a button without a caption is the
+        // unusual case, and a separate child node for every button's text is a
+        // lot of tree for what is one thing on screen. Its alignment is left to
+        // the author: `Label` already owns that question, and a node type
+        // cannot answer it — a bundle names components, it cannot set fields.
+        .{ .name = "Button", .components = &.{ "control", "button", "label" } },
     },
 );
 

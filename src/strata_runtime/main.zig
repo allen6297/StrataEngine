@@ -28,6 +28,18 @@ const Options = struct {
     /// Print every contact that begins. Verifying a sensor by looking at a
     /// screenshot is not verifying it.
     log_contacts: bool = false,
+
+    /// Pin the pointer here instead of reading the real mouse, so a run that
+    /// nobody is watching can still be over a button. Same shape as `--hold`
+    /// for the keyboard, and the same reason: a screenshot of a hover state is
+    /// otherwise at the mercy of where the mouse was left.
+    pointer: ?strata.math.Vec2 = null,
+    /// Frame range to hold the left button down for, inclusive.
+    press_from: u32 = 0,
+    press_to: u32 = 0,
+    /// Print a line whenever a button is clicked. A pressed-looking screenshot
+    /// is not proof that the click ever completed.
+    log_clicks: bool = false,
 };
 
 /// Owns the fonts and their atlases, one atlas per pixel size.
@@ -117,6 +129,19 @@ const FontCache = struct {
 };
 
 /// Prints contacts by node name, which is the only form a person can check.
+/// Names every button clicked this frame.
+///
+/// A screenshot can show a button looking pressed; only this says the release
+/// landed and the click actually completed.
+fn reportClicks(out: *std.Io.Writer, world: *strata.World, frame: u32) !void {
+    const pool = world.pool(strata.ui.Button) orelse return;
+    for (pool.entities(), pool.values()) |e, button| {
+        if (!button.clicked) continue;
+        try out.print("frame {d}: clicked {s}\n", .{ frame, nameOf(world, e) });
+        try out.flush();
+    }
+}
+
 fn reportContacts(
     out: *std.Io.Writer,
     world: *strata.World,
@@ -250,6 +275,11 @@ fn loadPendingTextures(
             loadTexture(gpa, io, renderer, library, mounted, sprite.texture);
         }
     }
+    if (world.pool(strata.ui.TextureRect)) |pool| {
+        for (pool.values()) |picture| {
+            loadTexture(gpa, io, renderer, library, mounted, picture.texture);
+        }
+    }
 }
 
 /// Uploads one texture, if it is not already up and has not already failed.
@@ -379,6 +409,28 @@ pub fn main(init: std.process.Init) !void {
                 .from = try std.fmt.parseInt(u32, from, 10),
                 .to = try std.fmt.parseInt(u32, to, 10),
             });
+        } else if (std.mem.eql(u8, arg, "--pointer")) {
+            // x:y, in the same pixels the UI is laid out in.
+            i += 1;
+            if (i == args.len) return error.MissingPointer;
+            var parts = std.mem.splitScalar(u8, args[i], ':');
+            const x = parts.next() orelse return error.BadPointer;
+            const y = parts.next() orelse return error.BadPointer;
+            options.pointer = .init(
+                try std.fmt.parseFloat(f32, x),
+                try std.fmt.parseFloat(f32, y),
+            );
+        } else if (std.mem.eql(u8, arg, "--press")) {
+            // from:to, the range in frames, matching --hold.
+            i += 1;
+            if (i == args.len) return error.MissingPress;
+            var parts = std.mem.splitScalar(u8, args[i], ':');
+            const from = parts.next() orelse return error.BadPress;
+            const to = parts.next() orelse return error.BadPress;
+            options.press_from = try std.fmt.parseInt(u32, from, 10);
+            options.press_to = try std.fmt.parseInt(u32, to, 10);
+        } else if (std.mem.eql(u8, arg, "--log-clicks")) {
+            options.log_clicks = true;
         } else if (std.mem.eql(u8, arg, "--log-contacts")) {
             options.log_contacts = true;
         } else if (std.mem.eql(u8, arg, "--headless")) {
@@ -594,6 +646,15 @@ pub fn main(init: std.process.Init) !void {
     var draw_list_3d: strata.render3d.DrawList3D = .empty;
     defer draw_list_3d.deinit(gpa);
 
+    // Rebuilt each frame; kept out here so the paint order it resolves does
+    // not reallocate every time the window is drawn.
+    var ui_layout: strata.ui.Layout = .empty;
+    defer ui_layout.deinit(gpa);
+
+    // Which button took the current press, and what the pointer did last
+    // frame. Out here because a press and its release are different frames.
+    var ui_interaction: strata.ui.Interaction = .idle;
+
     var font_cache: FontCache = .{ .gpa = gpa };
     defer font_cache.deinit();
     font_cache.open(init.io);
@@ -630,6 +691,19 @@ pub fn main(init: std.process.Init) !void {
         stage.dt = input.dt;
         scripted.frame = frame;
         actions.poll();
+
+        // UI first, and against the rectangles the previous frame left behind:
+        // the user clicked what was on the screen, not what is about to be.
+        // Being ahead of the scripts is what lets one read `clicked` in the
+        // same frame the click happened.
+        const scripted_press = options.press_to != 0 and
+            frame >= options.press_from and frame <= options.press_to;
+        ui_interaction.update(&world, &ui_layout, .{
+            .position = options.pointer orelse input.mouse,
+            .down = if (options.pointer != null) scripted_press else input.mouse_down,
+        });
+        if (options.log_clicks) try reportClicks(stdout, &world, frame);
+
         strata.character.step(&world, &physics, &actions, input.dt);
         // Frame time, not the physics tick: animation is a picture, and
         // running it at the fixed rate stutters whenever the two disagree.
@@ -657,6 +731,12 @@ pub fn main(init: std.process.Init) !void {
 
         try loadPendingTextures(gpa, init.io, &renderer, &world, &library, if (mounted) |*p| p else null);
         try draw_list.buildAll(gpa, &world, view, viewport, renderer.textureSizes(), font_cache.fonts());
+
+        // The UI layer, over the scene and untouched by the camera. Layout is
+        // not part of `app.step` because it needs the viewport, and `step` is
+        // deliberately free of anything screen-shaped so it can run headless.
+        try ui_layout.build(gpa, &tree, &world, viewport);
+        try draw_list.buildUI(gpa, &world, &ui_layout, viewport, renderer.textureSizes(), font_cache.fonts());
 
         // After the build, because laying out text is what rasterises the
         // glyphs an atlas needs to contain before it is uploaded.

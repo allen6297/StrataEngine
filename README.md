@@ -365,6 +365,13 @@ the last frame. The runtime has no dvui, so that capture renders into an
 offscreen target, blits it to the window and downloads it — which is also
 why the pixel format is read from the swapchain rather than assumed.
 
+Input can be scripted, so a run nobody is watching still exercises the
+paths a person would: `--hold key:from:to` holds a key over a frame range,
+`--pointer X:Y` pins the pointer instead of reading the real mouse,
+`--press FROM:TO` holds the left button, and `--log-clicks` names each
+button as its click completes. Without the pointer override a screenshot of
+a hover state is at the mercy of where the mouse happened to be left.
+
 ## | Frame
 
     input -> systems/scripts -> command flush -> hierarchy refresh
@@ -773,10 +780,54 @@ does not need it — a panel filled by a column, a column of fixed rows —
 works without it. Worth doing when a popup that hugs its content is the
 thing being built, and not before.
 
-**No interaction yet.** Hover, focus and a `Button` node are their own
-problem and none of it is needed to answer whether the layout is right.
-Selecting a UI node in the editor works and outlines its rectangle;
-dragging one does not, because there is no transform to write to.
+### Buttons
+
+`Button` is a control that answers the pointer: three colours — `normal`,
+`hover`, `pressed` — and three state flags the pointer pass writes. Three
+colours rather than one plus a formula, because "hover is normal lightened
+15%" stops holding the moment someone wants a dark button, and it is not a
+rule anyone can see in the inspector.
+
+The node type bundles `label`, so a button is one node rather than a node
+plus a caption child. Its alignment is left to the author: a bundle names
+components and cannot set fields, and `Label` already owns that question.
+
+**Hit-testing runs against the previous frame's rectangles, and that is
+deliberate.** The user clicked what was on the screen, which is what the
+last frame laid out; testing against rectangles they have not seen yet
+misses whenever the UI moved. It also puts the pass before scripts in the
+frame, so a script asking "was this clicked" gets an answer from the same
+frame rather than the next one:
+
+    poll -> UI pointer -> systems/scripts -> flush -> propagate
+         -> UI layout -> render
+
+`clicked` is true for exactly one frame, and only when a press and its
+release both landed on the same button. Press, drag away, release is a
+cancelled click everywhere else and it is one here too — which is why the
+pass remembers which button took the press rather than just testing the
+release. Dragging off a held button pops it back to its normal colour,
+because the pressed colour is the promise that letting go will activate it;
+dragging back on re-presses it. A button hidden mid-press fires nothing.
+
+Occlusion falls out of the paint order for free: `pick` walks the layout
+back to front, so a control drawn over a button takes the click, while a
+container — always painted before its children — never steals from the
+buttons inside it.
+
+**Only the runtime dispatches this.** In the editor you are authoring, so
+clicking a button selects its node; buttons draw at their normal colour and
+nothing reacts. That is the same line Godot draws, and it is why the editor
+needs no part of this beyond rendering.
+
+Driving it without a hand on the mouse: `--pointer X:Y` pins the pointer,
+`--press FROM:TO` holds the left button over a frame range, and
+`--log-clicks` names each button as its click completes. A screenshot can
+show a button *looking* pressed; only the log says the release landed.
+
+**Still missing.** Keyboard focus and tab order, a disabled state, and
+scroll containers. Each is its own problem and none of them is needed to
+answer whether a button works.
 
 ## | Animation
 
