@@ -495,6 +495,25 @@ Adding the panel does not change a layout that was already saved, since
 `editor-layout.zon` wins over the default. It can be added from the Panels
 menu, or the file deleted to take the new default.
 
+## | Menus
+
+The toolbar is a menu bar: Project, Scene, Editor, Debug, with undo and
+redo as buttons on the right.
+
+A flat row of buttons worked while there were four actions and stopped
+when there were a dozen. A row makes everything equally prominent, which
+means nothing is, and it has nowhere to put an action used once a week.
+
+Grouped by what an action is about rather than what it does: Project is
+the whole thing on disk, Scene is the one open, Editor is the tool itself,
+and Debug is what you reach for when something is wrong. Export lives
+under Project and writes a signed `.app` into `dist/`, which was
+previously only reachable from the command line.
+
+Undo and redo stay as buttons. They are the most used commands in the
+editor and their labels carry the history — burying "Undo Set Property"
+one click deep would cost more than the space it saves.
+
 ## | Modes
 
 A fixed-width sidebar down the left edge chooses what the central panel
@@ -707,12 +726,57 @@ than turning inside out and reappearing across its parent, and a collapsed
 one emits no quad — an invisible rectangle that still answers a click is
 worse than nothing there at all.
 
+### Containers
+
+`VBoxContainer` and `HBoxContainer` are controls that place their own
+children instead of letting each solve its anchors. A container takes over
+the walk: it hands each child a finished rectangle, and `visit` uses that
+in place of `solve`. A container and an anchor are two answers to the same
+question, so inside a container the anchors simply do not apply.
+
+They are two components rather than one with an axis field. A node type is
+a list of components and cannot set a value, so a single `BoxContainer`
+would leave `VBoxContainer` and `HBoxContainer` as the same node under two
+names — you would add one and then have to fix it. Both reduce to a `Box`
+descriptor and the layout is written once, parameterised by axis.
+
+A child's size along the axis comes from its own offsets, read as a plain
+box. That reuses the two fields already there rather than adding a
+`min_size` meaning nothing anywhere else, and it keeps the inspector's
+numbers saying what the node's size is either way. Across the axis every
+child is stretched to fill: a row of buttons that are not the same height
+reads as a mistake rather than a choice.
+
+`Control.grow` claims a share of whatever is left over. A weight rather
+than a flag, because equal weights splitting evenly and a 2 taking twice a
+1 is the same field doing strictly more, and 0 is a good default. When
+anything grows the leftover is consumed by definition, which is why
+`alignment` — `start`, `centre`, `end` — only has something to place in a
+run that does not fill its container.
+
+A hidden child takes no room and leaves no gap. Leaving a hole where one
+used to be is never what hiding it meant, and it is the reason pass one
+counts `visible` rather than `visible_in_tree`: the child's effective
+visibility has not been computed yet at that point, and the authored flag
+is the right question anyway.
+
+The pass walks the sibling chain twice — once for the totals, once to hand
+out slots — rather than collecting children into a list. Slots cannot be
+assigned until the totals are known, and walking a linked list twice is
+cheaper than an allocation per container per frame.
+
+**Sizing is top-down only.** A container's own size comes from its anchors
+or from its parent container, never from its children, so there is no
+shrink-to-fit. Godot gets that from a bottom-up minimum-size pass; adding
+one here means a measure phase before the place phase, and every case that
+does not need it — a panel filled by a column, a column of fixed rows —
+works without it. Worth doing when a popup that hugs its content is the
+thing being built, and not before.
+
 **No interaction yet.** Hover, focus and a `Button` node are their own
 problem and none of it is needed to answer whether the layout is right.
 Selecting a UI node in the editor works and outlines its rectangle;
 dragging one does not, because there is no transform to write to.
-Containers that size their children — `VBox` and friends — are the other
-obvious next piece, and they slot in as a second stage of the same pass.
 
 ## | Animation
 

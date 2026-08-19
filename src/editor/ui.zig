@@ -20,6 +20,7 @@ const strata = @import("Strata");
 
 const document = @import("document.zig");
 const layout_mod = @import("layout.zig");
+const exporter = @import("export.zig");
 const theme = @import("theme.zig");
 const Document = document.Document;
 const NodeId = document.NodeId;
@@ -943,39 +944,41 @@ fn modeSidebar(ed: *Editor) Allocator.Error!void {
 
 // --- toolbar -------------------------------------------------------------
 
+/// The menu bar.
+///
+/// Menus rather than a row of buttons. The row worked while there were four
+/// actions and stopped when there were a dozen: a flat row makes everything
+/// equally prominent, which means nothing is, and it has nowhere to put an
+/// action that is used once a week.
+///
+/// Grouped by what the action is about, not by what it does to. Project is the
+/// whole thing on disk, Scene is the one open, Editor is the tool itself, and
+/// Debug is what you reach for when something is wrong.
 fn toolbar(ed: *Editor) Allocator.Error!void {
     var bar = dvui.box(@src(), .{ .dir = .horizontal }, .{
         .expand = .horizontal,
         .background = true,
-        .margin = .all(4),
+        .padding = .{ .x = 4, .w = 4, .y = 2, .h = 2 },
     });
     defer bar.deinit();
 
-    // A dot rather than the usual asterisk in the title: the toolbar is the
-    // first place anyone looks, and there is no title bar to put it in.
-    if (dvui.button(@src(), if (ed.doc.isDirty()) "Save *" else "Save", .{}, .{})) {
-        saveScene(ed);
-    }
+    {
+        // One menu widget holding every top-level entry, so hovering moves
+        // between open menus the way a menu bar is expected to.
+        var menu = dvui.menu(@src(), .horizontal, .{});
+        defer menu.deinit();
 
-    if (dvui.button(@src(), "Add Node", .{}, .{})) {
-        try addNode(ed);
+        try projectMenu(ed);
+        try sceneMenu(ed);
+        try editorMenu(ed);
+        try debugMenu(ed);
     }
-
-    // The root has no parent to survive its deletion, so deleting it would
-    // leave the editor with no scene.
-    const can_delete = ed.selected != .none and ed.selected != ed.root;
-    if (actionButton(@src(), "Delete", can_delete, 0)) {
-        const doomed = ed.selected;
-        ed.selected = parentOf(ed, doomed);
-        ed.doc.deleteNode(doomed) catch {};
-    }
-
-    try panelsMenu(ed);
 
     _ = dvui.spacer(@src(), .{ .expand = .horizontal });
 
-    // Labelling the buttons with the action makes the history legible, which
-    // is most of what an undo stack is for.
+    // Undo and redo stay as buttons. They are the most used commands in the
+    // editor and their labels carry the history — burying "Undo Set Property"
+    // one click deep would cost more than the space it saves.
     const undo_label = if (ed.doc.undoLabel()) |l|
         try std.fmt.allocPrint(ed.scratch.allocator(), "Undo {s}", .{l})
     else
@@ -995,31 +998,207 @@ fn toolbar(ed: *Editor) Allocator.Error!void {
     }
 }
 
-/// A button that reports its own unavailability.
+/// Opens a top-level menu, or returns null when it is closed.
 ///
-/// dvui has no disabled state, so this dims the label and swallows the click.
-/// A button that looks live and does nothing is worse than one that looks
-/// dead: the first teaches you the editor is broken, the second teaches you
-/// why nothing happened.
+/// Every menu wants the same three lines; a helper keeps the interesting part
+/// of each one visible.
+fn openMenu(src: std.builtin.SourceLocation, label: []const u8) ?*dvui.FloatingMenuWidget {
+    const r = dvui.menuItemLabel(src, label, .{ .submenu = true }, .{}) orelse return null;
+    // A distinct id_extra, because dvui identifies a widget by source location
+    // plus that — and here the item and its popup share a location, being
+    // opened from one helper rather than two adjacent call sites.
+    return dvui.floatingMenu(src, .{ .from = r }, .{ .id_extra = popup_key });
+}
+
+/// Separates a menu's popup from the item that opens it. Any constant does,
+/// as long as no menu uses it for an item.
+const popup_key: u64 = 0xf10a71;
+
+/// An item that is unavailable right now.
 ///
-/// `key` disambiguates buttons sharing a source location.
-fn actionButton(
-    src: std.builtin.SourceLocation,
-    label: []const u8,
-    enabled: bool,
-    key: u64,
-) bool {
-    const clicked = dvui.button(src, label, .{}, .{
+/// dvui has no disabled menu item, so this dims it and swallows the click, the
+/// same bargain the toolbar buttons make.
+fn menuItem(label: []const u8, enabled: bool, key: u64) bool {
+    const clicked = dvui.menuItemLabel(@src(), label, .{}, .{
         .id_extra = key,
+        .expand = .horizontal,
         .color_text = if (enabled) null else theme.muted,
-    });
+    }) != null;
     return clicked and enabled;
 }
 
-pub const default_scene_path = "untitled.tscn";
+/// The project as a whole: what is on disk and what ships.
+fn projectMenu(ed: *Editor) Allocator.Error!void {
+    var fw = openMenu(@src(), "Project") orelse return;
+    defer fw.deinit();
 
-/// Writes the scene back to where it came from. Reports into the output panel
-/// rather than stderr, since the editor is the thing being used.
+    if (menuItem("Save Scene", true, 0)) {
+        fw.close();
+        saveScene(ed);
+    }
+    if (menuItem("Reload Scene", ed.scene_path != null, 1)) {
+        fw.close();
+        reloadScene(ed);
+    }
+
+    _ = dvui.separator(@src(), .{ .expand = .horizontal, .margin = .{ .y = 4, .h = 4 } });
+
+    if (menuItem("Export macOS Bundle", ed.scene_path != null, 2)) {
+        fw.close();
+        exportBundle(ed);
+    }
+
+    _ = dvui.separator(@src(), .{ .id_extra = 1, .expand = .horizontal, .margin = .{ .y = 4, .h = 4 } });
+
+    if (menuItem("Quit", true, 3)) {
+        fw.close();
+        ed.quit = true;
+    }
+}
+
+/// The scene that is open.
+fn sceneMenu(ed: *Editor) Allocator.Error!void {
+    var fw = openMenu(@src(), "Scene") orelse return;
+    defer fw.deinit();
+
+    if (menuItem("Add Node", true, 0)) {
+        fw.close();
+        try addNode(ed);
+    }
+
+    // The root has no parent to survive its deletion.
+    const can_delete = ed.selected != .none and ed.selected != ed.root;
+    if (menuItem("Delete Node", can_delete, 1)) {
+        fw.close();
+        const doomed = ed.selected;
+        ed.selected = parentOf(ed, doomed);
+        ed.doc.deleteNode(doomed) catch {};
+    }
+
+    _ = dvui.separator(@src(), .{ .expand = .horizontal, .margin = .{ .y = 4, .h = 4 } });
+
+    // Also on the floating transport. Duplicated deliberately: the transport
+    // is where you reach during work, the menu is where you look when you do
+    // not yet know the transport exists.
+    if (menuItem(if (isPlaying(ed)) "Stop" else "Play", true, 2)) {
+        fw.close();
+        if (isPlaying(ed)) stopScene(ed) else playScene(ed);
+    }
+}
+
+/// The tool itself.
+fn editorMenu(ed: *Editor) Allocator.Error!void {
+    var fw = openMenu(@src(), "Editor") orelse return;
+    defer fw.deinit();
+
+    for (layout_mod.all_panels, 0..) |panel, i| {
+        if (ed.layout.findPanel(panel) != null) continue;
+        const label = try std.fmt.allocPrint(ed.scratch.allocator(), "Show {s}", .{panel});
+        if (menuItem(label, true, i)) {
+            fw.close();
+            // Queued: the dockspace treats its layout as immutable while open,
+            // and the toolbar runs before it.
+            ed.pending_show = panel;
+        }
+    }
+
+    _ = dvui.separator(@src(), .{ .expand = .horizontal, .margin = .{ .y = 4, .h = 4 } });
+
+    if (menuItem("Reset Layout", true, 100)) {
+        fw.close();
+        ed.pending_reset = true;
+    }
+}
+
+/// What you reach for when something is wrong.
+fn debugMenu(ed: *Editor) Allocator.Error!void {
+    var fw = openMenu(@src(), "Debug") orelse return;
+    defer fw.deinit();
+
+    if (menuItem("Log Scene Tree", ed.root != .none, 0)) {
+        fw.close();
+        logTree(ed, ed.root, 0);
+    }
+    if (menuItem("Log Assets", true, 1)) {
+        fw.close();
+        logAssets(ed);
+    }
+
+    _ = dvui.separator(@src(), .{ .expand = .horizontal, .margin = .{ .y = 4, .h = 4 } });
+
+    if (menuItem("Clear Output", true, 2)) {
+        fw.close();
+        ed.messages.clearRetainingCapacity();
+        _ = ed.log_arena.reset(.retain_capacity);
+    }
+}
+
+/// Re-reads the open scene from disk, discarding nothing: the unsaved guard
+/// in `openScene` applies, so this cannot lose work.
+fn reloadScene(ed: *Editor) void {
+    const path = ed.scene_path orelse return;
+    // Copied first: `openScene` frees the arena the current path lives in.
+    const owned = ed.keep(path) catch return;
+    openScene(ed, owned) catch |err| switch (err) {
+        error.UnsavedChanges => ed.log("reload: save first, or your edits would be lost", .{}),
+        error.InvalidScene => {},
+        else => ed.log("reload: {s}", .{@errorName(err)}),
+    };
+}
+
+/// Exports the open scene as a .app beside the project.
+fn exportBundle(ed: *Editor) void {
+    const path = ed.scene_path orelse return;
+    saveScene(ed);
+
+    const stem = std.fs.path.stem(path);
+    const out = std.fmt.allocPrint(ed.scratch.allocator(), "dist/{s}.app", .{stem}) catch return;
+
+    const report = exporter.run(ed.gpa, ed.io, .{
+        .scenes = &.{path},
+        .output_path = out,
+        .format = .macos_bundle,
+    }) catch |err| {
+        ed.log("export failed: {s}", .{@errorName(err)});
+        return;
+    };
+    ed.log("exported {s}: {d} entries, {d} bytes{s}", .{
+        out,
+        report.entries,
+        report.bytes_written,
+        if (report.signed) ", signed" else "",
+    });
+}
+
+/// Prints the tree to the output panel, indented.
+fn logTree(ed: *Editor, id: NodeId, depth: u32) void {
+    const e = ed.doc.entityOf(id) orelse return;
+    const name = ed.world.get(Name, e) orelse return;
+
+    var indent: [64]u8 = undefined;
+    const width = @min(depth * 2, indent.len);
+    @memset(indent[0..width], ' ');
+    ed.log("{s}{s}  [{s}]", .{ indent[0..width], name.text, name.type_name });
+
+    var child = (ed.world.get(Node, e) orelse return).first_child;
+    while (child != .none) {
+        logTree(ed, ed.doc.idOf(child), depth + 1);
+        child = (ed.world.get(Node, child) orelse return).next_sibling;
+    }
+}
+
+/// Lists imported assets with their ids, which are otherwise invisible: a
+/// scene refers to them by id and nothing else shows the mapping.
+fn logAssets(ed: *Editor) void {
+    if (ed.library.count() == 0) {
+        ed.log("no assets imported", .{});
+        return;
+    }
+    for (ed.library.assets.items) |asset| {
+        ed.log("{f}  {s}  ({s})", .{ asset.id, asset.path, @tagName(asset.kind) });
+    }
+}
+
 pub const OpenError = error{
     /// The open scene has edits the file does not have. Refusing beats
     /// discarding them: there is no confirmation dialog yet, and losing work
@@ -1204,6 +1383,30 @@ fn runtimePath(ed: *Editor) ?[]const u8 {
     return std.fs.path.join(ed.scratch.allocator(), &.{ base, "strata_runtime" }) catch null;
 }
 
+/// A button that reports its own unavailability.
+///
+/// dvui has no disabled state, so this dims the label and swallows the click.
+/// A button that looks live and does nothing is worse than one that looks
+/// dead: the first teaches you the editor is broken, the second teaches you
+/// why nothing happened.
+///
+/// `key` disambiguates buttons sharing a source location.
+fn actionButton(
+    src: std.builtin.SourceLocation,
+    label: []const u8,
+    enabled: bool,
+    key: u64,
+) bool {
+    const clicked = dvui.button(src, label, .{}, .{
+        .id_extra = key,
+        .color_text = if (enabled) null else theme.muted,
+    });
+    return clicked and enabled;
+}
+
+/// Where Save writes when the scene has never been named.
+pub const default_scene_path = "untitled.tscn";
+
 pub fn saveScene(ed: *Editor) void {
     if (ed.root == .none) {
         ed.log("save: nothing to save", .{});
@@ -1235,34 +1438,6 @@ pub fn saveScene(ed: *Editor) void {
 }
 
 /// Re-adds panels the user has closed, and resets the arrangement.
-fn panelsMenu(ed: *Editor) Allocator.Error!void {
-    var m = dvui.menu(@src(), .horizontal, .{});
-    defer m.deinit();
-
-    const r = dvui.menuItemLabel(@src(), "Panels", .{ .submenu = true }, .{}) orelse return;
-
-    var fw = dvui.floatingMenu(@src(), .{ .from = r }, .{});
-    defer fw.deinit();
-
-    for (layout_mod.all_panels, 0..) |panel, i| {
-        if (ed.layout.findPanel(panel) != null) continue;
-        const label = try std.fmt.allocPrint(ed.scratch.allocator(), "Show {s}", .{panel});
-        if (dvui.menuItemLabel(@src(), label, .{}, .{ .id_extra = i, .expand = .horizontal }) != null) {
-            fw.close();
-            // Queued: dockspace treats the layout as immutable while open, and
-            // the toolbar runs before it.
-            ed.pending_show = panel;
-        }
-    }
-
-    if (dvui.menuItemLabel(@src(), "Reset Layout", .{}, .{ .expand = .horizontal }) != null) {
-        fw.close();
-        ed.pending_reset = true;
-    }
-}
-
-/// Undo can destroy the selected node. Walk up to something that still exists
-/// rather than leaving the inspector pointed at a dead id.
 fn pruneSelection(ed: *Editor) Allocator.Error!void {
     if (ed.selected != .none and ed.doc.entityOf(ed.selected) == null) {
         ed.selected = if (ed.doc.entityOf(ed.root) != null) ed.root else .none;
