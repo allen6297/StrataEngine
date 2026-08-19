@@ -1178,6 +1178,28 @@ Turning a RoseGold value into a component field needs a type registry on
 the engine side for the VM to interrogate — the same one the scene format
 and inspector use, described above.
 
+RoseGold stays a separate repository, and not only out of habit: it is a
+language with its own CLI, language server, debug adapter and formatter.
+Folding it in would make this repository ship an LSP for a general-purpose
+language, put a `rosegold` binary in the engine's build, and mean anyone
+wanting the language had to clone a game engine. The separation is also
+what keeps `script.zig` talking to it through `vm.Session` and `parser` and
+nothing else — in-tree there would be nothing stopping the engine reaching
+into VM internals, and the language would quietly stop standing alone.
+
+What separation cost was a workflow, and that is fixed rather than
+tolerated. A checkout at `../RoseGold_Zig` is used automatically in
+preference to the pin, because anyone with the language beside the engine
+is working on both and wants the source rather than last week's tarball;
+`-Drosegold-pinned` says otherwise for a release, and a clean clone has no
+sibling so it takes the pin without being asked. A linked RoseGold that
+does not expose its embedding API now prints a banner at build time, since
+the previous single line of startup output and a silently skipped test
+count let exactly that state persist for weeks. And `zig build
+repin-rosegold` replaces fetching, copying a hash and editing two lines of
+ZON by hand, which is how a pin ends up naming a commit older than the
+thing it was bumped for.
+
 Scripting has three states, and the engine reports which one it is in
 rather than failing: `absent` (not linked), `no_embedding_api` (linked,
 but an older RoseGold whose module root does not expose `vm` and

@@ -100,6 +100,7 @@ pub fn build(b: *std.Build) void {
     // absent, unpushed, or mid-rewrite.
     const engine_options = b.addOptions();
     engine_options.addOption(bool, "rosegold", rosegold != null);
+    warnIfScriptingDegraded(b, rosegold);
     mod.addOptions("build_options", engine_options);
     if (rosegold) |rg| mod.addImport("rosegold", rg);
 
@@ -177,11 +178,53 @@ pub fn build(b: *std.Build) void {
 
     // One test binary per module: a test executable covers a single module, so
     // the engine, the editor and the CLI each need their own.
+    // Re-pinning by hand is fetch, copy a hash, edit two lines of ZON, and
+    // hope the URL and hash agree. A step keeps the pair in step.
+    const repin = b.addSystemCommand(&.{"tools/repin-rosegold.sh"});
+    if (b.args) |args| repin.addArgs(args);
+    b.step("repin-rosegold", "Re-pin the RoseGold dependency to a commit")
+        .dependOn(&repin.step);
+
     const test_step = b.step("test", "Run tests");
     for ([_]*std.Build.Module{ mod, editor_mod, exe.root_module, runtime.root_module }) |test_mod| {
         const tests = b.addTest(.{ .root_module = test_mod });
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
+}
+
+/// Says so, loudly, when scripting is linked but unusable.
+///
+/// This state — RoseGold resolved, but its module root not exposing `vm` and
+/// `parser` — once persisted for weeks. The engine reported it in one line of
+/// startup output and the affected tests skipped silently, so nothing ever
+/// made it obvious. A build-time banner is harder to miss than either, and it
+/// names the fix rather than only the symptom.
+fn warnIfScriptingDegraded(b: *std.Build, rosegold: ?*std.Build.Module) void {
+    const module = rosegold orelse return;
+
+    // Read rather than imported: build.zig cannot ask a module what it
+    // declares, and grepping the source it is about to compile is the only
+    // way to know before the compiler does.
+    const source = module.root_source_file orelse return;
+    const path = source.getPath(b);
+    const text = std.Io.Dir.cwd().readFileAlloc(b.graph.io, path, b.allocator, .limited(1 << 20)) catch return;
+
+    if (std.mem.indexOf(u8, text, "pub const vm") != null and
+        std.mem.indexOf(u8, text, "pub const parser") != null) return;
+
+    std.debug.print(
+        \\
+        \\  ============================================================
+        \\  RoseGold is linked but does not expose its embedding API.
+        \\
+        \\  {s}
+        \\  needs `pub const vm` and `pub const parser` at its root.
+        \\
+        \\  Scripts will not run and the scripting tests will skip.
+        \\  ============================================================
+        \\
+        \\
+    , .{path});
 }
 
 /// Resolves RoseGold, or null when scripting is switched off or unresolved.
@@ -206,16 +249,39 @@ fn rosegoldModule(
         "scripting",
         "Build with RoseGold linked in (default: true)",
     ) orelse true;
-    const local = b.option(
+    const explicit = b.option(
         []const u8,
         "rosegold-path",
         "Path to a local RoseGold checkout, overriding the pinned dependency",
     );
+    const pinned = b.option(
+        bool,
+        "rosegold-pinned",
+        "Ignore a sibling RoseGold checkout and use the pinned dependency (default: false)",
+    ) orelse false;
 
     if (!enabled) {
-        if (local != null) std.debug.panic("-Drosegold-path is meaningless with -Dscripting=false", .{});
+        if (explicit != null) std.debug.panic("-Drosegold-path is meaningless with -Dscripting=false", .{});
         return null;
     }
+
+    // A sibling checkout wins unless told otherwise. RoseGold and the engine
+    // are written together, and a pin means the engine can only use what has
+    // been published — which is how a pair of uncommitted lines in RoseGold
+    // once left scripting switched off here for weeks, reported as a single
+    // line nobody read. Anyone with the language checked out beside the engine
+    // is co-developing the two and wants the source, not last week's tarball.
+    //
+    // `-Drosegold-pinned` is how a release build says otherwise, and a clean
+    // clone has no sibling so it takes the pin without asking for anything.
+    const local: ?[]const u8 = explicit orelse blk: {
+        const sibling: []const u8 = "../RoseGold_Zig";
+        const root = b.pathJoin(&.{ sibling, "src", "root.zig" });
+        std.Io.Dir.cwd().access(b.graph.io, root, .{}) catch break :blk null;
+        if (pinned) break :blk null;
+        std.debug.print("strata: building against the RoseGold checkout at {s} (-Drosegold-pinned to use the pin)\n", .{sibling});
+        break :blk sibling;
+    };
 
     if (local) |path| {
         const root = b.pathJoin(&.{ path, "src", "root.zig" });
