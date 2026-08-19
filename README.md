@@ -582,6 +582,35 @@ The editor draws labels through the same atlas the runtime uses, rather
 than through dvui's own fonts, so what the editor shows is what the game
 will draw.
 
+## | Animation
+
+Two things that look unrelated and are the same shape: sprite frames and
+property tweens. Something changes over time and then stops or repeats, so
+they share a step and a clock.
+
+Driven by frame time, not the physics tick. A tween is a picture, not a
+simulation — running it at the fixed rate makes it stutter whenever the
+display rate and the tick rate disagree, which is most of the time.
+Physics wants determinism and animation wants smoothness, and those pull
+in opposite directions.
+
+`AnimatedSprite2D` reads its frames from a grid on one texture rather than
+a texture per frame. A bind per frame would undo the batching that makes
+2D fast, and the UV rect added for text is exactly what a sheet needs, so
+this cost almost nothing. Frame advance is a `while`, not an `if`: a frame
+that took longer than several animation frames should skip them, not play
+them in slow motion for the next second. A one-shot animation rests on its
+last frame rather than snapping back, because an explosion that returns to
+frame one reads as a loop.
+
+`Tween2D` moves one property between two values. Targets are a fixed set
+rather than a field path resolved through the registry — the registry
+could drive any field by name, and that is right for a keyframe system,
+but naming the handful of things scenes actually tween keeps this
+type-checked and allocation-free. A finished tween clamps to exactly its
+destination: a fade that stops at 0.98 alpha leaves something faintly
+visible.
+
 ## | Assets
 
 Scanning the project directory mints an ID for anything with a recognised

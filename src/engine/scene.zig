@@ -54,6 +54,8 @@ pub const builtin_registry: Registry = .init(
         @import("render3d.zig").MeshInstance3D,
         @import("render3d.zig").Camera3DNode,
         @import("render.zig").Label,
+        @import("render.zig").AnimatedSprite2D,
+        @import("animation.zig").Tween2D,
     },
     &.{
         .{ .name = "Node", .components = &.{} },
@@ -66,6 +68,7 @@ pub const builtin_registry: Registry = .init(
         .{ .name = "MeshInstance3D", .components = &.{ "transform3d", "mesh3d" } },
         .{ .name = "Camera3D", .components = &.{ "transform3d", "camera3d" } },
         .{ .name = "Label", .components = &.{ "transform2d", "label" } },
+        .{ .name = "AnimatedSprite2D", .components = &.{ "transform2d", "animatedsprite2d" } },
         // Body and shape together, because a body with no extent does nothing
         // and splitting them would make the common case two steps. A compound
         // body adds further shapes as child nodes.

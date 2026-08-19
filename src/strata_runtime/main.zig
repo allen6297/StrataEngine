@@ -237,34 +237,42 @@ fn loadPendingTextures(
     library: *strata.assets.Library,
     mounted: ?*strata.pack.Pack,
 ) !void {
-    const pool = world.pool(strata.render.Sprite2D) orelse return;
-
-    for (pool.values()) |sprite| {
-        if (sprite.texture == .none) continue;
-        if (renderer.textures.contains(sprite.texture) or renderer.failed.contains(sprite.texture)) continue;
-
-        var hex: [17]u8 = undefined;
-        var name_writer: std.Io.Writer = .fixed(&hex);
-        sprite.texture.format(&name_writer) catch continue;
-        const key = name_writer.buffered();
-
-        const bytes: []const u8 = blk: {
-            // In a pack, textures are keyed by their asset id — the path they
-            // came from is a development detail that does not ship.
-            if (mounted) |p| break :blk p.get(key) orelse continue;
-
-            const asset = library.find(sprite.texture) orelse continue;
-            break :blk std.Io.Dir.cwd().readFileAlloc(io, asset.path, gpa, .limited(64 << 20)) catch continue;
-        };
-
-        renderer.loadTexture(sprite.texture, bytes) catch |err| {
-            std.log.err("texture {s}: {s} ({s})", .{
-                key,
-                @errorName(err),
-                strata.assets.image.lastError(),
-            });
-        };
+    // Every component that names a texture, not just Sprite2D. Missing one
+    // here does not fail loudly: the texture is never uploaded, the size
+    // lookup returns nothing, and the sprite is silently skipped.
+    if (world.pool(strata.render.Sprite2D)) |pool| {
+        for (pool.values()) |sprite| {
+            loadTexture(gpa, io, renderer, library, mounted, sprite.texture);
+        }
     }
+    if (world.pool(strata.render.AnimatedSprite2D)) |pool| {
+        for (pool.values()) |sprite| {
+            loadTexture(gpa, io, renderer, library, mounted, sprite.texture);
+        }
+    }
+}
+
+/// Uploads one texture, if it is not already up and has not already failed.
+fn loadTexture(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    renderer: *strata.render.gpu.Renderer,
+    library: *strata.assets.Library,
+    mounted: ?*strata.pack.Pack,
+    id: strata.assets.AssetId,
+) void {
+    if (id == .none) return;
+    if (renderer.textures.contains(id) or renderer.failed.contains(id)) return;
+
+    const bytes = assetBytes(gpa, io, id, library, mounted) orelse return;
+
+    renderer.loadTexture(id, bytes) catch |err| {
+        std.log.err("texture {f}: {s} ({s})", .{
+            id,
+            @errorName(err),
+            strata.assets.image.lastError(),
+        });
+    };
 }
 
 /// Serves script source from the mounted pack, falling back to the working
@@ -534,6 +542,7 @@ pub fn main(init: std.process.Init) !void {
             scripted.frame = frame;
             actions.poll();
             strata.character.step(&world, &physics, &actions, stage.dt);
+            strata.animation.step(&world, stage.dt);
             loadPendingSounds(gpa, init.io, &mixer, &world, &library, if (mounted) |*p| p else null);
             strata.audio.step(&world, &mixer);
             scripts.step(stage.dt);
@@ -622,6 +631,9 @@ pub fn main(init: std.process.Init) !void {
         scripted.frame = frame;
         actions.poll();
         strata.character.step(&world, &physics, &actions, input.dt);
+        // Frame time, not the physics tick: animation is a picture, and
+        // running it at the fixed rate stutters whenever the two disagree.
+        strata.animation.step(&world, input.dt);
         loadPendingSounds(gpa, init.io, &mixer, &world, &library, if (mounted) |*p| p else null);
         strata.audio.step(&world, &mixer);
         scripts.step(input.dt);

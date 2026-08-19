@@ -1149,7 +1149,7 @@ fn inspectorPanel(ed: *Editor) Allocator.Error!void {
         return;
     };
 
-    var scroll = dvui.scrollArea(@src(), .{}, .{ .expand = .both });
+    var scroll = dvui.scrollArea(@src(), .{}, .{ .expand = .both});
     defer scroll.deinit();
 
     try nameSection(ed, id, e);

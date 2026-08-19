@@ -52,6 +52,79 @@ pub const Sprite2D = struct {
     color: Color = .{},
 };
 
+/// The whole of a texture.
+pub const full_uv: Bounds = .{ .min = .{ .x = 0, .y = 0 }, .max = .{ .x = 1, .y = 1 } };
+
+/// A sprite whose picture comes from one cell of a grid.
+///
+/// A sheet rather than a texture per frame: a bind per frame would undo the
+/// batching that makes 2D fast, and an animation is by definition several
+/// pictures shown in sequence. The grid is described rather than packed,
+/// because a uniform grid is what every sprite-sheet exporter emits and
+/// describing it takes two numbers.
+pub const AnimatedSprite2D = struct {
+    pub const component_name = "animatedsprite2d";
+    /// Driven by the animation system every frame, so serialising them would
+    /// write noise that changes whenever the scene was last played.
+    pub const skip_fields = .{ "frame", "elapsed" };
+
+    texture: AssetId = .none,
+    /// Cells across and down. Both must be at least one or there is no grid.
+    columns: u16 = 1,
+    rows: u16 = 1,
+    /// Which cells make up the animation, as a half-open range over the grid
+    /// read left to right, top to bottom. `last` of zero means "to the end",
+    /// so the common case of the whole sheet needs no numbers at all.
+    first: u16 = 0,
+    last: u16 = 0,
+    /// Cells per second.
+    fps: f32 = 10,
+    looping: bool = true,
+    playing: bool = true,
+    /// Drawn size. Zero uses the cell's own pixel size.
+    size: Vec2 = .{},
+    color: Color = .{},
+
+    frame: u16 = 0,
+    elapsed: f32 = 0,
+
+    /// The cell after the last one played.
+    pub fn end(self: AnimatedSprite2D) u16 {
+        const cells = @as(u32, @max(self.columns, 1)) * @max(self.rows, 1);
+        const limit: u16 = @intCast(@min(cells, std.math.maxInt(u16)));
+        if (self.last == 0 or self.last > limit) return limit;
+        return self.last;
+    }
+
+    pub fn frameCount(self: AnimatedSprite2D) u16 {
+        const stop = self.end();
+        return if (stop > self.first) stop - self.first else 1;
+    }
+
+    /// The region of the sheet the current frame occupies.
+    pub fn uv(self: AnimatedSprite2D) Bounds {
+        const columns: f32 = @floatFromInt(@max(self.columns, 1));
+        const rows: f32 = @floatFromInt(@max(self.rows, 1));
+
+        const cell = self.first + @min(self.frame, self.frameCount() - 1);
+        const column: f32 = @floatFromInt(cell % @max(self.columns, 1));
+        const row: f32 = @floatFromInt(cell / @max(self.columns, 1));
+
+        return .{
+            .min = .init(column / columns, row / rows),
+            .max = .init((column + 1) / columns, (row + 1) / rows),
+        };
+    }
+
+    /// The pixel size of one cell, given the whole sheet's size.
+    pub fn cellSize(self: AnimatedSprite2D, sheet: Vec2) Vec2 {
+        return .init(
+            sheet.x / @as(f32, @floatFromInt(@max(self.columns, 1))),
+            sheet.y / @as(f32, @floatFromInt(@max(self.rows, 1))),
+        );
+    }
+};
+
 /// Screen-space quad, corners in order: top-left, top-right, bottom-right,
 /// bottom-left of the *untransformed* rectangle. Rotation can put them
 /// anywhere, so nothing downstream may assume they are axis-aligned.
@@ -341,7 +414,7 @@ pub const DrawList = struct {
 
         if (world.pool(ColorRect)) |pool| {
             for (pool.entities(), pool.values()) |e, rect| {
-                try self.emit(gpa, world, e, camera, viewport, screen, rect.size, rect.color, .none);
+                try self.emit(gpa, world, e, camera, viewport, screen, rect.size, rect.color, .none, full_uv);
             }
         }
 
@@ -352,7 +425,20 @@ pub const DrawList = struct {
                 else
                     sizes.lookup(sizes.ctx, sprite.texture) orelse continue;
 
-                try self.emit(gpa, world, e, camera, viewport, screen, size, sprite.color, sprite.texture);
+                try self.emit(gpa, world, e, camera, viewport, screen, size, sprite.color, sprite.texture, full_uv);
+            }
+        }
+
+        if (world.pool(AnimatedSprite2D)) |pool| {
+            for (pool.entities(), pool.values()) |e, sprite| {
+                const size = if (sprite.size.x > 0 and sprite.size.y > 0)
+                    sprite.size
+                else if (sizes.lookup(sizes.ctx, sprite.texture)) |sheet|
+                    sprite.cellSize(sheet)
+                else
+                    continue;
+
+                try self.emit(gpa, world, e, camera, viewport, screen, size, sprite.color, sprite.texture, sprite.uv());
             }
         }
 
@@ -455,6 +541,7 @@ pub const DrawList = struct {
         size: Vec2,
         color: Color,
         texture: AssetId,
+        uv: Bounds,
     ) Allocator.Error!void {
         const transform = world.get(Transform2D, e) orelse return;
 
@@ -466,7 +553,13 @@ pub const DrawList = struct {
             .{ .x = -half.x, .y = half.y },
         };
 
-        var quad: Quad = .{ .corners = undefined, .color = color, .texture = texture, .entity = e };
+        var quad: Quad = .{
+            .corners = undefined,
+            .color = color,
+            .texture = texture,
+            .uv = uv,
+            .entity = e,
+        };
         for (local, 0..) |corner, i| {
             quad.corners[i] = camera.worldToScreen(transform.world.xform(corner), viewport);
         }

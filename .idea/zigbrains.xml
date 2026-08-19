@@ -4,8 +4,1024 @@
     <option name="projects">
       <list><![CDATA[{
   "name": "Strata",
-  "version": "0.0.0",
+  "version": "0.0.1",
   "path": "/Users/kalob/Documents/CODE/Strata",
+  "steps": [
+    {
+      "name": "install",
+      "description": "Copy build artifacts to prefix path",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "uninstall",
+      "description": "Remove build artifacts from prefix path",
+      "kind": "uninstall"
+    },
+    {
+      "name": "run",
+      "description": "Run the app",
+      "kind": "run"
+    },
+    {
+      "name": "test",
+      "description": "Run tests",
+      "kind": "run"
+    }
+  ],
+  "modules": [
+    {
+      "root": "src/engine/root.zig",
+      "public": true,
+      "imports": []
+    },
+    {
+      "root": "src/editor/root.zig",
+      "public": true,
+      "imports": [
+        {
+          "name": "Strata",
+          "owner": 0,
+          "module": 0
+        }
+      ]
+    },
+    {
+      "root": "src/strata/main.zig",
+      "public": false,
+      "imports": [
+        {
+          "name": "Strata",
+          "owner": 0,
+          "module": 0
+        },
+        {
+          "name": "editor",
+          "owner": 0,
+          "module": 1
+        }
+      ]
+    }
+  ],
+  "dependencies": []
+}]]><![CDATA[{
+  "name": "sdl",
+  "version": "0.4.2+3.4.4",
+  "path": "/Users/kalob/Documents/CODE/Strata/zig-pkg/sdl-0.4.2+3.4.4-SDL--tB1pQFLgwvCakiiOSoZIuVaz6a6-_gOZC66AGRD",
+  "steps": [
+    {
+      "name": "install",
+      "description": "Copy build artifacts to prefix path",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "uninstall",
+      "description": "Remove build artifacts from prefix path",
+      "kind": "uninstall"
+    },
+    {
+      "name": "install_sdl",
+      "description": "Install SDL",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "install_sdl_test",
+      "description": "Install SDL_test",
+      "kind": "install_artifact"
+    }
+  ],
+  "modules": [
+    {
+      "root": "<null>",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "<null>",
+      "public": false,
+      "imports": []
+    }
+  ],
+  "dependencies": []
+}]]><![CDATA[{
+  "name": "dvui",
+  "version": "0.5.0-dev",
+  "path": "/Users/kalob/Documents/CODE/Strata/zig-pkg/dvui-0.5.0-dev-AQFJmYBGAQFhUuXUS0U7WFjJ08PUmNUhuzUVr7x7JPZK",
+  "steps": [
+    {
+      "name": "install",
+      "description": "Copy build artifacts to prefix path",
+      "kind": "compile"
+    },
+    {
+      "name": "uninstall",
+      "description": "Remove build artifacts from prefix path",
+      "kind": "uninstall"
+    },
+    {
+      "name": "test",
+      "description": "Test the dvui codebase",
+      "kind": "run"
+    },
+    {
+      "name": "check",
+      "description": "Check that the entire dvui codebase has no syntax errors",
+      "kind": "compile"
+    },
+    {
+      "name": "test-sdl2-standalone",
+      "description": "Test sdl2-standalone",
+      "kind": "run"
+    },
+    {
+      "name": "compile-sdl2-standalone",
+      "description": "Compile sdl2-standalone",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "sdl2-standalone",
+      "description": "Run sdl2-standalone",
+      "kind": "run"
+    },
+    {
+      "name": "test-sdl2-ontop",
+      "description": "Test sdl2-ontop",
+      "kind": "run"
+    },
+    {
+      "name": "compile-sdl2-ontop",
+      "description": "Compile sdl2-ontop",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "sdl2-ontop",
+      "description": "Run sdl2-ontop",
+      "kind": "run"
+    },
+    {
+      "name": "compile-sdl2-app",
+      "description": "Compile sdl2-app",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "sdl2-app",
+      "description": "Run sdl2-app",
+      "kind": "run"
+    },
+    {
+      "name": "test-sdl3-standalone",
+      "description": "Test sdl3-standalone",
+      "kind": "run"
+    },
+    {
+      "name": "compile-sdl3-standalone",
+      "description": "Compile sdl3-standalone",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "sdl3-standalone",
+      "description": "Run sdl3-standalone",
+      "kind": "run"
+    },
+    {
+      "name": "test-sdl3-ontop",
+      "description": "Test sdl3-ontop",
+      "kind": "run"
+    },
+    {
+      "name": "compile-sdl3-ontop",
+      "description": "Compile sdl3-ontop",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "sdl3-ontop",
+      "description": "Run sdl3-ontop",
+      "kind": "run"
+    },
+    {
+      "name": "test-sdl3-app",
+      "description": "Test sdl3-app",
+      "kind": "run"
+    },
+    {
+      "name": "compile-sdl3-app",
+      "description": "Compile sdl3-app",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "sdl3-app",
+      "description": "Run sdl3-app",
+      "kind": "run"
+    },
+    {
+      "name": "test-sdl3-multi-win",
+      "description": "Test sdl3-multi-win",
+      "kind": "run"
+    },
+    {
+      "name": "compile-sdl3-multi-win",
+      "description": "Compile sdl3-multi-win",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "sdl3-multi-win",
+      "description": "Run sdl3-multi-win",
+      "kind": "run"
+    },
+    {
+      "name": "test-sdl3-docking",
+      "description": "Test sdl3-docking",
+      "kind": "run"
+    },
+    {
+      "name": "compile-sdl3-docking",
+      "description": "Compile sdl3-docking",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "sdl3-docking",
+      "description": "Run sdl3-docking",
+      "kind": "run"
+    },
+    {
+      "name": "test-sdl3gpu-standalone",
+      "description": "Test sdl3gpu-standalone",
+      "kind": "run"
+    },
+    {
+      "name": "compile-sdl3gpu-standalone",
+      "description": "Compile sdl3gpu-standalone",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "sdl3gpu-standalone",
+      "description": "Run sdl3gpu-standalone",
+      "kind": "run"
+    },
+    {
+      "name": "test-sdl3gpu-ontop",
+      "description": "Test sdl3gpu-ontop",
+      "kind": "run"
+    },
+    {
+      "name": "compile-sdl3gpu-ontop",
+      "description": "Compile sdl3gpu-ontop",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "sdl3gpu-ontop",
+      "description": "Run sdl3gpu-ontop",
+      "kind": "run"
+    },
+    {
+      "name": "compile-devtools",
+      "description": "Compile devtools",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "devtools",
+      "description": "Run devtools",
+      "kind": "run"
+    },
+    {
+      "name": "test-raylib-standalone",
+      "description": "Test raylib-standalone",
+      "kind": "run"
+    },
+    {
+      "name": "compile-raylib-standalone",
+      "description": "Compile raylib-standalone",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "raylib-standalone",
+      "description": "Run raylib-standalone",
+      "kind": "run"
+    },
+    {
+      "name": "test-raylib-ontop",
+      "description": "Test raylib-ontop",
+      "kind": "run"
+    },
+    {
+      "name": "compile-raylib-ontop",
+      "description": "Compile raylib-ontop",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "raylib-ontop",
+      "description": "Run raylib-ontop",
+      "kind": "run"
+    },
+    {
+      "name": "compile-raylib-app",
+      "description": "Compile raylib-app",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "raylib-app",
+      "description": "Run raylib-app",
+      "kind": "run"
+    },
+    {
+      "name": "test-raylib-zig-standalone",
+      "description": "Test raylib-zig-standalone",
+      "kind": "run"
+    },
+    {
+      "name": "compile-raylib-zig-standalone",
+      "description": "Compile raylib-zig-standalone",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "raylib-zig-standalone",
+      "description": "Run raylib-zig-standalone",
+      "kind": "run"
+    },
+    {
+      "name": "test-raylib-zig-ontop",
+      "description": "Test raylib-zig-ontop",
+      "kind": "run"
+    },
+    {
+      "name": "compile-raylib-zig-ontop",
+      "description": "Compile raylib-zig-ontop",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "raylib-zig-ontop",
+      "description": "Run raylib-zig-ontop",
+      "kind": "run"
+    },
+    {
+      "name": "compile-raylib-zig-app",
+      "description": "Compile raylib-zig-app",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "raylib-zig-app",
+      "description": "Run raylib-zig-app",
+      "kind": "run"
+    },
+    {
+      "name": "compile-glfw-app",
+      "description": "Compile glfw-app",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "glfw-app",
+      "description": "Run glfw-app",
+      "kind": "run"
+    },
+    {
+      "name": "compile-glfw-opengl-ontop",
+      "description": "Compile glfw-opengl-ontop",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "glfw-opengl-ontop",
+      "description": "Run glfw-opengl-ontop",
+      "kind": "run"
+    },
+    {
+      "name": "web-test",
+      "description": "Compile web-test",
+      "kind": "install_file"
+    },
+    {
+      "name": "serve-web-test",
+      "description": "Serve web-test",
+      "kind": "run"
+    },
+    {
+      "name": "web-app",
+      "description": "Compile web-app",
+      "kind": "install_file"
+    },
+    {
+      "name": "serve-web-app",
+      "description": "Serve web-app",
+      "kind": "run"
+    },
+    {
+      "name": "compile-wio-app",
+      "description": "Compile wio-app",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "wio-app",
+      "description": "Run wio-app",
+      "kind": "run"
+    },
+    {
+      "name": "test-wio-standalone",
+      "description": "Test wio-standalone",
+      "kind": "run"
+    },
+    {
+      "name": "compile-wio-standalone",
+      "description": "Compile wio-standalone",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "wio-standalone",
+      "description": "Run wio-standalone",
+      "kind": "run"
+    },
+    {
+      "name": "test-wio-ontop",
+      "description": "Test wio-ontop",
+      "kind": "run"
+    },
+    {
+      "name": "compile-wio-ontop",
+      "description": "Compile wio-ontop",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "wio-ontop",
+      "description": "Run wio-ontop",
+      "kind": "run"
+    },
+    {
+      "name": "test-pugl-standalone",
+      "description": "Test pugl-standalone",
+      "kind": "run"
+    },
+    {
+      "name": "compile-pugl-standalone",
+      "description": "Compile pugl-standalone",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "pugl-standalone",
+      "description": "Run pugl-standalone",
+      "kind": "run"
+    },
+    {
+      "name": "compile-pugl-app",
+      "description": "Compile pugl-app",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "pugl-app",
+      "description": "Run pugl-app",
+      "kind": "run"
+    },
+    {
+      "name": "compile-testing-app",
+      "description": "Compile testing-app",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "testing-app",
+      "description": "Run testing-app",
+      "kind": "run"
+    },
+    {
+      "name": "compile-frame-dump",
+      "description": "Compile frame-dump",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "frame-dump",
+      "description": "Run frame-dump",
+      "kind": "run"
+    },
+    {
+      "name": "docs",
+      "description": "Build documentation",
+      "kind": "install_dir"
+    },
+    {
+      "name": "compile-svg2tvg",
+      "description": "Compile svg2tvg",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "svg2tvg",
+      "description": "Run svg2tvg",
+      "kind": "run"
+    }
+  ],
+  "modules": [
+    {
+      "root": "src/backends/sdl.zig",
+      "public": true,
+      "imports": []
+    },
+    {
+      "root": "src/dvui.zig",
+      "public": true,
+      "imports": []
+    },
+    {
+      "root": "src/backends/render/default.zig",
+      "public": true,
+      "imports": []
+    },
+    {
+      "root": "src/backends/sdl3gpu.zig",
+      "public": true,
+      "imports": []
+    },
+    {
+      "root": "src/dvui.zig",
+      "public": true,
+      "imports": []
+    },
+    {
+      "root": "src/dvui.zig",
+      "public": true,
+      "imports": []
+    },
+    {
+      "root": "src/backends/raylib-c.zig",
+      "public": true,
+      "imports": []
+    },
+    {
+      "root": "src/dvui.zig",
+      "public": true,
+      "imports": []
+    },
+    {
+      "root": "src/backends/raylib-zig.zig",
+      "public": true,
+      "imports": []
+    },
+    {
+      "root": "src/dvui.zig",
+      "public": true,
+      "imports": []
+    },
+    {
+      "root": "src/backends/glfw.zig",
+      "public": true,
+      "imports": []
+    },
+    {
+      "root": "src/dvui.zig",
+      "public": true,
+      "imports": []
+    },
+    {
+      "root": "src/backends/web.zig",
+      "public": true,
+      "imports": []
+    },
+    {
+      "root": "src/dvui.zig",
+      "public": true,
+      "imports": []
+    },
+    {
+      "root": "src/dvui.zig",
+      "public": true,
+      "imports": []
+    },
+    {
+      "root": "src/backends/wio.zig",
+      "public": true,
+      "imports": []
+    },
+    {
+      "root": "src/dvui.zig",
+      "public": true,
+      "imports": []
+    },
+    {
+      "root": "src/backends/pugl.zig",
+      "public": true,
+      "imports": []
+    },
+    {
+      "root": "src/dvui.zig",
+      "public": true,
+      "imports": []
+    },
+    {
+      "root": "src/backends/testing.zig",
+      "public": true,
+      "imports": []
+    },
+    {
+      "root": "src/dvui.zig",
+      "public": true,
+      "imports": []
+    },
+    {
+      "root": "src/backends/proxy_bridge.zig",
+      "public": true,
+      "imports": []
+    },
+    {
+      "root": "src/backends/proxy.zig",
+      "public": true,
+      "imports": []
+    },
+    {
+      "root": "src/dvui.zig",
+      "public": true,
+      "imports": []
+    },
+    {
+      "root": "examples/sdl-standalone.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "examples/sdl-ontop.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "examples/app.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "src/backends/sdl.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "examples/sdl-standalone.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "examples/sdl-ontop.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "examples/app.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "examples/sdl-multi-win.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "examples/docking-standalone.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "examples/sdl3gpu-standalone.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "examples/sdl3gpu-ontop.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "examples/devtools.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "examples/raylib-standalone.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "examples/raylib-ontop.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "examples/app.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "examples/raylib-zig-standalone.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "examples/raylib-zig-ontop.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "examples/app.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "examples/app.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "examples/glfw-opengl-ontop.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "src/cacheBuster.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "examples/web-test.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "src/cacheBuster.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "examples/app.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "examples/app.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "examples/wio-standalone.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "examples/wio-ontop.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "examples/pugl-standalone.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "examples/app.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "examples/app.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "examples/frame-dump.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "./tools/svg2tvg.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "tools/serve_web_demo.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "src/dvui.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "docs/add_doc_logo.zig",
+      "public": false,
+      "imports": []
+    }
+  ],
+  "dependencies": []
+}]]><![CDATA[{
+  "name": "freetype",
+  "version": "2.14.1",
+  "path": "/Users/kalob/Documents/CODE/Strata/zig-pkg/freetype-2.14.1-alzUkceCqgDRZIP8PnxnNCd8jwfbwY0k1VhlTV2O5Ivo",
+  "steps": [
+    {
+      "name": "install",
+      "description": "Copy build artifacts to prefix path",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "uninstall",
+      "description": "Remove build artifacts from prefix path",
+      "kind": "uninstall"
+    }
+  ],
+  "modules": [
+    {
+      "root": "<null>",
+      "public": false,
+      "imports": []
+    }
+  ],
+  "dependencies": []
+}]]><![CDATA[{
+  "name": "vulkan",
+  "version": "0.0.0",
+  "path": "/Users/kalob/Documents/CODE/Strata/zig-pkg/vulkan-0.0.0-r7Ytx7N9AwD7IZt5_XNHtkJ4G9qY0pCH-cpcOsbL8wzD",
+  "steps": [
+    {
+      "name": "install",
+      "description": "Copy build artifacts to prefix path",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "uninstall",
+      "description": "Remove build artifacts from prefix path",
+      "kind": "uninstall"
+    },
+    {
+      "name": "test",
+      "description": "Run all the tests",
+      "kind": "run"
+    }
+  ],
+  "modules": [
+    {
+      "root": "src/main.zig",
+      "public": false,
+      "imports": []
+    }
+  ],
+  "dependencies": []
+}]]><![CDATA[{
+  "name": "svg2tvg",
+  "version": "0.0.0",
+  "path": "/Users/kalob/Documents/CODE/Strata/zig-pkg/svg2tvg-0.0.0-HpMZuaP8BQALdwSolfst0dPGUUn2ptqgfSxVs8RoQJ6K",
+  "steps": [
+    {
+      "name": "install",
+      "description": "Copy build artifacts to prefix path",
+      "kind": "uninstall"
+    },
+    {
+      "name": "uninstall",
+      "description": "Remove build artifacts from prefix path",
+      "kind": "uninstall"
+    },
+    {
+      "name": "test",
+      "description": "Run unit tests",
+      "kind": "run"
+    }
+  ],
+  "modules": [
+    {
+      "root": "src/root.zig",
+      "public": true,
+      "imports": []
+    }
+  ],
+  "dependencies": []
+}]]><![CDATA[{
+  "name": "xml",
+  "version": "0.2.0",
+  "path": "/Users/kalob/Documents/CODE/Strata/zig-pkg/xml-0.2.0-ZTbP3yI6AgB9Rpd2hQrueO63ib0Bm6mQiL_WB1t7JAmP",
+  "steps": [
+    {
+      "name": "install",
+      "description": "Copy build artifacts to prefix path",
+      "kind": "uninstall"
+    },
+    {
+      "name": "uninstall",
+      "description": "Remove build artifacts from prefix path",
+      "kind": "uninstall"
+    },
+    {
+      "name": "test",
+      "description": "Run the tests",
+      "kind": "run"
+    },
+    {
+      "name": "docs",
+      "description": "Build the documentation",
+      "kind": "install_dir"
+    },
+    {
+      "name": "install-examples",
+      "description": "Build and install the example programs",
+      "kind": "install_artifact"
+    }
+  ],
+  "modules": [
+    {
+      "root": "src/xml.zig",
+      "public": true,
+      "imports": []
+    },
+    {
+      "root": "examples/reader.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "examples/canonicalize.zig",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "examples/tree.zig",
+      "public": false,
+      "imports": []
+    }
+  ],
+  "dependencies": []
+}]]><![CDATA[{
+  "name": "tree_sitter",
+  "version": "0.27.0",
+  "path": "/Users/kalob/Documents/CODE/Strata/zig-pkg/tree_sitter-0.27.0-Tw2sR72eCwCRZKEZND6TJIgdWq9ZnPV9g_syCHLyNEGe",
+  "steps": [
+    {
+      "name": "install",
+      "description": "Copy build artifacts to prefix path",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "uninstall",
+      "description": "Remove build artifacts from prefix path",
+      "kind": "uninstall"
+    }
+  ],
+  "modules": [
+    {
+      "root": "<null>",
+      "public": false,
+      "imports": []
+    }
+  ],
+  "dependencies": []
+}]]><![CDATA[{
+  "name": "tree_sitter_json",
+  "version": null,
+  "path": "/Users/kalob/Documents/CODE/Strata/zig-pkg/N-V-__8AAHNaAgD6kjK3HX6lAf89chPqS5zIm0tLpvBQLOtX",
+  "steps": [
+    {
+      "name": "install",
+      "description": "Copy build artifacts to prefix path",
+      "kind": "uninstall"
+    },
+    {
+      "name": "uninstall",
+      "description": "Remove build artifacts from prefix path",
+      "kind": "uninstall"
+    }
+  ],
+  "modules": [],
+  "dependencies": []
+}]]><![CDATA[{
+  "name": "tree_sitter_zig",
+  "version": "1.1.2",
+  "path": "/Users/kalob/Documents/CODE/Strata/zig-pkg/tree_sitter_zig-1.1.2-YNf2GAt8XACdbaWHHiNMMfw--bLN1Av1rMsnq6bokMdL",
+  "steps": [
+    {
+      "name": "install",
+      "description": "Copy build artifacts to prefix path",
+      "kind": "install_artifact"
+    },
+    {
+      "name": "uninstall",
+      "description": "Remove build artifacts from prefix path",
+      "kind": "uninstall"
+    },
+    {
+      "name": "test",
+      "description": "Run unit tests",
+      "kind": "run"
+    }
+  ],
+  "modules": [
+    {
+      "root": "bindings/zig/root.zig",
+      "public": true,
+      "imports": []
+    },
+    {
+      "root": "<null>",
+      "public": false,
+      "imports": []
+    },
+    {
+      "root": "bindings/zig/test.zig",
+      "public": false,
+      "imports": []
+    }
+  ],
+  "dependencies": []
+}]]><![CDATA[{
+  "name": "RoseGold_Zig",
+  "version": "0.0.0",
+  "path": "/Users/kalob/Documents/CODE/Strata/zig-pkg/RoseGold_Zig-0.0.0-6RSebEjXDAAjKHvxOtwJroKFaB4hdYq7P9mNwWRjux0-",
   "steps": [
     {
       "name": "install",
@@ -37,13 +1053,12 @@
     {
       "root": "src/main.zig",
       "public": false,
-      "imports": [
-        {
-          "name": "Strata",
-          "owner": 0,
-          "module": 0
-        }
-      ]
+      "imports": []
+    },
+    {
+      "root": "src/fontend/tests.zig",
+      "public": false,
+      "imports": []
     }
   ],
   "dependencies": []

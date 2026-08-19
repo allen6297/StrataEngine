@@ -1,0 +1,48 @@
+[node type="Node2D" name="World"]
+
+[node type="ColorRect" name="Ground" parent="."]
+transform2d/position = (0, 250)
+colorrect/size = (900, 40)
+colorrect/color = (0.24, 0.3, 0.28, 1)
+
+[node type="AnimatedSprite2D" name="Ball" parent="."]
+transform2d/position = (0, 200)
+animatedsprite2d/texture = asset("17f3e45719031cd7")
+animatedsprite2d/columns = 6
+animatedsprite2d/fps = 12
+script/source = "scenes/bounce.rg"
+
+[node type="ColorRect" name="Platform" parent="."]
+transform2d/position = (-300, 120)
+colorrect/size = (140, 24)
+colorrect/color = (0.55, 0.4, 0.75, 1)
+tween2d/target = "position"
+tween2d/from = (-300, 120)
+tween2d/to = (300, 120)
+tween2d/duration = 2.5
+tween2d/easing = "ease_in_out"
+tween2d/ping_pong = true
+
+[node type="ColorRect" name="Pulse" parent="."]
+transform2d/position = (0, -180)
+colorrect/size = (120, 120)
+colorrect/color = (0.95, 0.6, 0.3, 1)
+tween2d/target = "opacity"
+tween2d/from = (1, 0)
+tween2d/to = (0.1, 0)
+tween2d/duration = 1.2
+tween2d/ping_pong = true
+
+[node type="AnimatedSprite2D" name="Spinner" parent="."]
+transform2d/position = (260, -60)
+transform2d/scale = (2, 2)
+animatedsprite2d/texture = asset("17f3e45719031cd7")
+animatedsprite2d/columns = 6
+animatedsprite2d/fps = 24
+
+[node type="Label" name="Caption" parent="."]
+transform2d/position = (16, 12)
+label/text = "engine animates the frames, bounce.rg moves the ball"
+label/size = 22
+label/anchor = "top_left"
+label/color = (0.75, 0.8, 0.9, 1)
